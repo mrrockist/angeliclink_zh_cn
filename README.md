@@ -1,18 +1,18 @@
-# AngelicLink_zh_cn (天使链接汉化脚本)
+# AngelicLink_zh_cn (天使链接简体中文汉化脚本 2.0)
 
-基于 Tampermonkey 的 DMM 游戏 エンジェリックリンク(天使链接) 网页版AI汉化脚本。
+基于 Tampermonkey 的 DMM 游戏 **エンジェリックリンク（天使链接）** 网页版汉化脚本。
 
-* 游戏每次从cloudflare worker同步最新汉化词库。
-* 自动收集并上传未翻译文本（10分钟上传一次），采用**gemini-3-flash-preview**模型自动翻译，部分文本采用人工校准。
-* 优化游戏内中文字体显示。
+* 每次启动自动从云端同步最新汉化词库与增量更新（兼容旧版历史人工校对词库）。
+* 采用 2.0 结构化原文采集与上下文 AI 精翻流程，支持角色设定、说话人与术语表联动，并持续人工校准。
+* 支持中文字体优化，以及主界面常驻按钮与伊甸桥牌（MNG）小游戏 UI 贴图汉化。
 
-##  食用方法
-*(A. 点击 [这里](https://raw.githubusercontent.com/mrrockist/angeliclink_zh_cn/main/angeliclink.user.js) 安装脚本。)*
+## 安装方法
+* **方式 A（推荐，官方安装页）**：点击 [安装 / 更新汉化脚本](https://angel-link-api.mrrockist.workers.dev/install)
+* **方式 B（Greasy Fork）**：通过 [Greasy Fork 订阅安装](https://greasyfork.org/zh-CN/scripts/569502-angeliclink-translate-zhcn)
+* **方式 C（GitHub 直装）**：点击 [angeliclink.user.js](https://raw.githubusercontent.com/mrrockist/angeliclink_zh_cn/main/angeliclink.user.js)
 
-*(B. 通过Greasy Fork [订阅](https://greasyfork.org/zh-CN/scripts/569502-angeliclink-translate-zhcn) )*
+## 隐私声明
+为了持续完善汉化词库，本脚本仅在后台匿名上报游戏中**尚未收录的官方静态日文文本与剧情结构元数据**至汉化服务器，不会收集玩家昵称、账号、密码或任何个人隐私数据。
 
-##  隐私声明
-为了不断完善汉化库，本脚本只会在后台自动收集游戏中**未被翻译的日文文本**，并匿名上传至cloudflare worker。不会收集您的账号、密码或其他个人隐私数据。
-
-##  开源协议
+## 开源协议
 [MIT License](LICENSE)
