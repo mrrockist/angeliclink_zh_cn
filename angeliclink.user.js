@@ -3,7 +3,7 @@
 // @name:zh-CN   天使链接简体中文汉化
 // @name:zh-TW   天使鏈接簡體中文漢化
 // @namespace    http://tampermonkey.net/
-// @version      2.0.0
+// @version      2.1.0
 // @description  DMM Game エンジェリックリンク (天使链接) 汉化脚本
 // @description:zh-CN DMM Game エンジェリックリンク (天使链接) 汉化脚本
 // @description:zh-TW DMM Game エンジェリックリンク (天使鏈接) 漢化腳本
@@ -24,7 +24,7 @@
 
 (() => {
   // client/src/config.mjs
-  var VERSION = "2.0.0";
+  var VERSION = "2.1.0";
   var API_URL = "https://angel-link-api.mrrockist.workers.dev";
   var UPLOAD_PROTOCOL = 4;
   var ORIGIN = "https://ancl.jp";
@@ -507,6 +507,21 @@
       }
       return item;
     }
+    function enqueue(item, { silent = false } = {}) {
+      if (!item || typeof item.path !== "string" || typeof item.img !== "string" || typeof item.story_id !== "string") return false;
+      if (item.st_id != null) remember(item.st_id, item.story_id);
+      if (sent.has(item.path) || queue.has(item.path)) return false;
+      queue.set(item.path, {
+        origin: ORIGIN,
+        path: item.path,
+        img: item.img,
+        story_id: item.story_id,
+        ...Number.isSafeInteger(+item.st_id) && +item.st_id > 0 ? { st_id: +item.st_id } : {}
+      });
+      persist();
+      if (!silent) schedule();
+      return true;
+    }
     function persist() {
       set("story_urls_queue", [...queue.values()]);
     }
@@ -516,7 +531,7 @@
         flush();
       }, Math.min(3e5, 2e3 * 2 ** failures));
     }
-    async function flush() {
+    async function flush({ silent = false } = {}) {
       if (busy || !queue.size) return;
       busy = true;
       const urls = [...queue.values()].slice(0, 50);
@@ -530,7 +545,7 @@
         set("story_urls_sent", [...sent]);
         persist();
         failures = 0;
-        if (data.inserted > 0) notify?.push(data.inserted > 1 ? `✨ 发现 ${data.inserted} 话新剧情，稍后自动翻译` : "✨ 发现新剧情，稍后自动翻译", "#4CAF50", 3500);
+        if (!silent && data.inserted > 0) notify?.push(data.inserted > 1 ? `✨ 发现 ${data.inserted} 话新剧情，稍后自动翻译` : "✨ 发现新剧情，稍后自动翻译", "#4CAF50", 3500);
       } catch {
         failures = Math.min(failures + 1, 8);
       } finally {
@@ -539,7 +554,7 @@
       }
     }
     schedule();
-    return { inspect, remember, flush, stats: () => ({ sent: [...sent], pending: [...queue.values()].map((r) => ({ ...r })), failures }) };
+    return { inspect, enqueue, remember, flush, stats: () => ({ sent: [...sent], pending: [...queue.values()].map((r) => ({ ...r })), failures }) };
   }
 
   // client/src/catalog-sync.mjs
@@ -714,6 +729,536 @@
     };
   }
 
+  // client/src/story-harvester.mjs
+  var KEY_ENABLED = "story_harvest_enabled";
+  var KEY_REFUSED_UNTIL = "story_harvest_refused_until";
+  var KEY_REJECTED = "story_harvest_rejected";
+  var KEY_RESOLVED = "story_harvest_resolved";
+  var GAME_API_URL = ORIGIN + "/game/api/v1/";
+  var REFUSAL_COOLDOWN_MS = 30 * 6e4;
+  var AUTO_START_DELAY_MS = 8e3;
+  var AUTO_BATCH_LIMIT = 30;
+  var MANUAL_BATCH_LIMIT = 50;
+  var DEFAULT_GAP_MIN_MS = 2500;
+  var DEFAULT_GAP_JITTER_MS = 1e3;
+  var MISSING_CACHE_MS = 15e3;
+  var FLUSH_EVERY = 5;
+  var TRANSIENT_ERROR_LIMIT = 3;
+  var MAX_RESOLVED_HISTORY = 5e3;
+  function parseSectionProgress(raw) {
+    const parts = String(raw || "").split("-");
+    return {
+      opened: Number.parseInt(parts[0], 10) || 0,
+      read: Number.parseInt(parts[1], 10) || 0
+    };
+  }
+  function extractTokenFromHead(doc) {
+    try {
+      const head = doc?.head;
+      if (!head) return "";
+      const text = head.innerHTML || head.textContent || "";
+      const m = text.match(/"token"\s*:\s*"([^"]+)"/);
+      return m ? m[1].trim() : "";
+    } catch {
+      return "";
+    }
+  }
+  function extractUnlockedEpisodes(storyMaster, initData) {
+    const map = /* @__PURE__ */ new Map();
+    const pd = initData?.result?.player_data ?? initData?.player_data;
+    if (!storyMaster || typeof storyMaster !== "object" || !pd || typeof pd !== "object") return map;
+    const storyProg = pd.story || {};
+    const addIfValid = (s, mod, eid, progress) => {
+      const st_id = Number(s?.st_id);
+      const img = typeof s?.img === "string" ? s.img.trim() : "";
+      if (!Number.isSafeInteger(st_id) || st_id <= 0 || !/^[\w-]+$/.test(img)) return;
+      if (!map.has(st_id)) {
+        map.set(st_id, { st_id, img, module: mod, entity_id: eid, order: Number(s.order) || 0, progress });
+      }
+    };
+    const charaProg = storyProg.chara && typeof storyProg.chara === "object" ? storyProg.chara : {};
+    for (const [cid, list] of Object.entries(storyMaster.chara?.story || {})) {
+      if (!Array.isArray(list)) continue;
+      const read = Number(charaProg[cid]) || 0;
+      if (read <= 0) continue;
+      const sig = String(read);
+      for (const s of list) {
+        if (Number(s?.order) > 0 && Number(s.order) <= read) addIfValid(s, "chara", cid, sig);
+      }
+    }
+    for (const mod of ["event", "limited"]) {
+      const modProg = storyProg[mod] && typeof storyProg[mod] === "object" ? storyProg[mod] : {};
+      for (const [sid, list] of Object.entries(storyMaster[mod]?.story || {})) {
+        if (!Array.isArray(list)) continue;
+        const raw = modProg[sid];
+        const { read } = parseSectionProgress(raw);
+        if (read <= 0) continue;
+        const sig = String(raw || read);
+        for (const s of list) {
+          if (Number(s?.order) > 0 && Number(s.order) <= read) addIfValid(s, mod, sid, sig);
+        }
+      }
+    }
+    const mainSections = storyMaster.main?.section || {};
+    const mainStories = storyMaster.main?.story || {};
+    const openedMain = storyProg.main && typeof storyProg.main === "object" ? storyProg.main : {};
+    const mainEntry = Object.entries(openedMain)[0];
+    if (mainEntry) {
+      const [curSid, curReadRaw] = mainEntry;
+      const curRead = Number(curReadRaw) || 0;
+      const orderOf = (id) => {
+        const o = Number(mainSections[id]?.order);
+        return Number.isFinite(o) ? o : Number.MAX_SAFE_INTEGER;
+      };
+      const curOrder = orderOf(curSid);
+      const mainSig = JSON.stringify(openedMain);
+      for (const [sid, list] of Object.entries(mainStories)) {
+        if (!Array.isArray(list)) continue;
+        const secOrder = orderOf(sid);
+        const read = secOrder < curOrder ? list.length : secOrder === curOrder ? curRead : 0;
+        if (read <= 0) continue;
+        for (const s of list) {
+          if (Number(s?.order) > 0 && Number(s.order) <= read) addIfValid(s, "main", sid, mainSig);
+        }
+      }
+    }
+    return map;
+  }
+  function createStoryHarvester({
+    requestApi,
+    stories,
+    notify,
+    rawFetch,
+    ensureStoryMaster,
+    gapMinMs = DEFAULT_GAP_MIN_MS,
+    gapJitterMs = DEFAULT_GAP_JITTER_MS,
+    autoDelayMs = AUTO_START_DELAY_MS,
+    nowFn = () => Date.now()
+  }) {
+    let enabled = !!get(KEY_ENABLED, false);
+    let refusedUntil = Number(get(KEY_REFUSED_UNTIL, 0)) || 0;
+    let rejected = { ...get(KEY_REJECTED, {}) || {} };
+    const resolved = new Set(Array.isArray(get(KEY_RESOLVED, [])) ? get(KEY_RESOLVED, []) : []);
+    let token = extractTokenFromHead(gameWindow.document);
+    let tokenDead = "";
+    let initData = null;
+    let storyMaster = null;
+    let unlockedMap = /* @__PURE__ */ new Map();
+    let missingSet = null;
+    let missingFetchedAt = 0;
+    let phase = "idle";
+    let statusText = enabled ? "等待游戏加载数据" : "未开启";
+    let candidateCount = 0;
+    let sessionFound = 0;
+    let sessionChecked = 0;
+    let sessionTarget = 0;
+    let stopRequested = false;
+    let running = false;
+    let autoTriggered = false;
+    let autoTimer = null;
+    let sleepCancel = null;
+    const listeners = /* @__PURE__ */ new Set();
+    const emit = () => {
+      const snap = getState();
+      for (const fn of listeners) {
+        try {
+          fn(snap);
+        } catch {
+        }
+      }
+    };
+    function getActiveToken() {
+      if (!token) token = extractTokenFromHead(gameWindow.document);
+      if (!token || token === tokenDead) return "";
+      return token;
+    }
+    function isInCooldown() {
+      return refusedUntil > nowFn();
+    }
+    function formatCooldownTime() {
+      try {
+        const d = new Date(refusedUntil);
+        return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+      } catch {
+        return "30分钟后";
+      }
+    }
+    function shuffleInPlace(arr) {
+      for (let i = arr.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        const tmp = arr[i];
+        arr[i] = arr[j];
+        arr[j] = tmp;
+      }
+      return arr;
+    }
+    function computeCandidates() {
+      if (!missingSet || !unlockedMap.size) return [];
+      const list = [];
+      for (const [st_id, ep] of unlockedMap) {
+        if (!missingSet.has(st_id)) continue;
+        if (resolved.has(st_id)) continue;
+        if (rejected[String(st_id)] === ep.progress) continue;
+        list.push(ep);
+      }
+      return list;
+    }
+    function refreshUnlocked() {
+      if (!initData || !storyMaster) return;
+      unlockedMap = extractUnlockedEpisodes(storyMaster, initData);
+      if (missingSet) candidateCount = computeCandidates().length;
+      if (enabled && !autoTriggered && !running && !isInCooldown()) {
+        autoTriggered = true;
+        scheduleAutoRun();
+      }
+      emit();
+    }
+    function scheduleAutoRun() {
+      if (autoTimer || !enabled || running) return;
+      autoTimer = setTimeout(() => {
+        autoTimer = null;
+        if (enabled && !running && !isInCooldown()) start2({ manual: false });
+      }, autoDelayMs);
+    }
+    function waitCancellable(ms) {
+      if (ms <= 0) return Promise.resolve();
+      return new Promise((resolve) => {
+        const id = setTimeout(() => {
+          sleepCancel = null;
+          resolve();
+        }, ms);
+        sleepCancel = () => {
+          clearTimeout(id);
+          sleepCancel = null;
+          resolve();
+        };
+      });
+    }
+    function persistResolved() {
+      const arr = [...resolved];
+      set(KEY_RESOLVED, arr.length > MAX_RESOLVED_HISTORY ? arr.slice(-MAX_RESOLVED_HISTORY) : arr);
+    }
+    async function fetchMissingList(force = false) {
+      if (!force && missingSet && nowFn() - missingFetchedAt < MISSING_CACHE_MS) return missingSet;
+      const data = await requestApi("missing-story-ids");
+      if (!data?.success || !Array.isArray(data.st_ids)) throw new Error("missing_list_failed");
+      missingSet = new Set(data.st_ids.map(Number).filter((n) => Number.isSafeInteger(n) && n > 0));
+      missingFetchedAt = nowFn();
+      candidateCount = computeCandidates().length;
+      return missingSet;
+    }
+    async function queryStoryId(st_id, activeToken) {
+      const fetchFn = rawFetch || gameWindow.fetch;
+      if (!fetchFn || !gameWindow.msgpack?.encode || !gameWindow.msgpack?.decode) {
+        return { kind: "fatal", reason: "no_msgpack" };
+      }
+      const body = gameWindow.msgpack.encode({ params: { st_id } });
+      let res;
+      try {
+        res = await fetchFn(GAME_API_URL, {
+          method: "POST",
+          mode: "cors",
+          cache: "no-cache",
+          credentials: "same-origin",
+          headers: {
+            "content-type": "application/x-msgpack",
+            authorization: `Bearer ${activeToken}`,
+            "x-class": "Story",
+            "x-func": "getStoryId"
+          },
+          body
+        });
+      } catch {
+        return { kind: "transient", reason: "network" };
+      }
+      if (res.status === 403 || res.status === 429) return { kind: "refused", status: res.status };
+      if (res.status === 401) return { kind: "token_invalid" };
+      if (!res.ok) return { kind: "transient", reason: "http_" + res.status };
+      let decoded;
+      try {
+        const buf = await res.arrayBuffer();
+        decoded = gameWindow.msgpack.decode(new Uint8Array(buf));
+      } catch {
+        return { kind: "transient", reason: "decode_failed" };
+      }
+      const errCode = decoded?.error?.code;
+      if (typeof errCode === "number" && errCode !== 0) {
+        if (errCode === 230304) return { kind: "rejected", code: errCode };
+        if (errCode === -32522) return { kind: "token_invalid", code: errCode };
+        if (errCode === -32401) return { kind: "maintenance", code: errCode };
+        return { kind: "transient", reason: "code_" + errCode };
+      }
+      const storyId = decoded?.result?.story_id;
+      if (typeof storyId === "string" && /^[\w-]+$/.test(storyId)) {
+        return { kind: "ok", story_id: storyId };
+      }
+      return { kind: "transient", reason: "empty_result" };
+    }
+    async function start2({ manual = true, shuffle = true } = {}) {
+      if (!enabled || running) return getState();
+      if (isInCooldown()) {
+        phase = "cooldown";
+        statusText = `服务器限流保护中，${formatCooldownTime()} 后恢复`;
+        emit();
+        return getState();
+      }
+      const activeToken = getActiveToken();
+      if (!activeToken) {
+        phase = "token_expired";
+        statusText = "未检测到登录凭证，请刷新游戏页";
+        emit();
+        return getState();
+      }
+      if (!storyMaster && typeof ensureStoryMaster === "function") {
+        try {
+          const loaded = await ensureStoryMaster();
+          if (loaded) storyMaster = loaded;
+        } catch {
+        }
+      }
+      if (!initData || !storyMaster) {
+        phase = "waiting";
+        statusText = "等待进入游戏完成数据加载";
+        emit();
+        return getState();
+      }
+      running = true;
+      stopRequested = false;
+      sessionFound = 0;
+      sessionChecked = 0;
+      phase = "running";
+      statusText = "正在对比云端缺失清单…";
+      emit();
+      let batchQueued = 0;
+      let transientStreak = 0;
+      let rejectedDirty = false;
+      let resolvedDirty = false;
+      try {
+        unlockedMap = extractUnlockedEpisodes(storyMaster, initData);
+        await fetchMissingList(true);
+        const candidates = computeCandidates();
+        if (shuffle && candidates.length > 1) shuffleInPlace(candidates);
+        candidateCount = candidates.length;
+        if (!candidates.length) {
+          phase = "done";
+          sessionTarget = 0;
+          statusText = "你已解锁的剧情云端均已收录";
+          emit();
+          return getState();
+        }
+        const cap = manual ? MANUAL_BATCH_LIMIT : AUTO_BATCH_LIMIT;
+        const batch = candidates.slice(0, cap);
+        sessionTarget = batch.length;
+        statusText = `限速补全中（0 / ${sessionTarget}）`;
+        emit();
+        for (let i = 0; i < batch.length; i++) {
+          if (stopRequested || !enabled) {
+            phase = "paused";
+            statusText = `已暂停（本轮补齐 ${sessionFound} 话）`;
+            break;
+          }
+          if (i > 0) {
+            const delay = gapMinMs + (gapJitterMs > 0 ? Math.floor(Math.random() * gapJitterMs) : 0);
+            await waitCancellable(delay);
+            if (stopRequested || !enabled) {
+              phase = "paused";
+              statusText = `已暂停（本轮补齐 ${sessionFound} 话）`;
+              break;
+            }
+          }
+          const curToken = getActiveToken();
+          if (!curToken) {
+            phase = "token_expired";
+            statusText = "登录状态已失效，请刷新游戏页";
+            break;
+          }
+          const ep = batch[i];
+          const res = await queryStoryId(ep.st_id, curToken);
+          sessionChecked++;
+          if (res.kind === "ok") {
+            transientStreak = 0;
+            sessionFound++;
+            resolved.add(ep.st_id);
+            resolvedDirty = true;
+            candidateCount = Math.max(0, candidateCount - 1);
+            stories.enqueue({
+              origin: ORIGIN,
+              path: `/img/game/event/${ep.img}/${res.story_id}.json`,
+              img: ep.img,
+              story_id: res.story_id,
+              st_id: ep.st_id
+            }, { silent: true });
+            batchQueued++;
+            if (batchQueued >= FLUSH_EVERY) {
+              batchQueued = 0;
+              persistResolved();
+              resolvedDirty = false;
+              await stories.flush({ silent: true });
+            }
+            statusText = `限速补全中（${sessionChecked} / ${sessionTarget}）`;
+            emit();
+          } else if (res.kind === "rejected") {
+            transientStreak = 0;
+            rejected[String(ep.st_id)] = ep.progress;
+            rejectedDirty = true;
+            candidateCount = Math.max(0, candidateCount - 1);
+            statusText = `限速补全中（${sessionChecked} / ${sessionTarget}）`;
+            emit();
+          } else if (res.kind === "refused") {
+            refusedUntil = nowFn() + REFUSAL_COOLDOWN_MS;
+            set(KEY_REFUSED_UNTIL, refusedUntil);
+            phase = "cooldown";
+            statusText = `服务器已拒绝请求，自动暂停至 ${formatCooldownTime()}`;
+            break;
+          } else if (res.kind === "token_invalid") {
+            tokenDead = curToken;
+            phase = "token_expired";
+            statusText = "登录状态已过期，请刷新游戏页";
+            break;
+          } else if (res.kind === "maintenance") {
+            phase = "maintenance";
+            statusText = "游戏维护中，已自动暂停";
+            break;
+          } else if (res.kind === "fatal") {
+            phase = "error";
+            statusText = "当前页面不支持自动补全";
+            break;
+          } else {
+            transientStreak++;
+            if (transientStreak >= TRANSIENT_ERROR_LIMIT) {
+              phase = "error";
+              statusText = "连续请求失败，已自动暂停";
+              break;
+            }
+          }
+        }
+        if (phase === "running") {
+          phase = candidateCount > 0 ? "paused" : "done";
+          statusText = candidateCount > 0 ? `本轮已补齐 ${sessionFound} 话，剩余 ${candidateCount} 话可继续` : `本轮已补齐 ${sessionFound} 话，已全部收录`;
+        }
+      } catch {
+        phase = "error";
+        statusText = "拉取缺失清单失败，请稍后重试";
+      } finally {
+        if (rejectedDirty) set(KEY_REJECTED, rejected);
+        if (resolvedDirty) persistResolved();
+        if (batchQueued > 0) {
+          try {
+            await stories.flush({ silent: true });
+          } catch {
+          }
+        }
+        running = false;
+        if (sessionFound > 0) {
+          notify?.push(`✨ 已协助补全 ${sessionFound} 话缺失剧情，稍后自动翻译`, "#4CAF50", 4e3);
+        }
+        emit();
+      }
+      return getState();
+    }
+    function stop() {
+      stopRequested = true;
+      if (autoTimer) {
+        clearTimeout(autoTimer);
+        autoTimer = null;
+      }
+      if (sleepCancel) sleepCancel();
+      if (!running && phase === "running") phase = "paused";
+      emit();
+    }
+    function setEnabled(next) {
+      const val = !!next;
+      enabled = val;
+      set(KEY_ENABLED, val);
+      if (!val) {
+        stop();
+        phase = "idle";
+        statusText = "未开启";
+        emit();
+        return getState();
+      }
+      phase = "idle";
+      statusText = isInCooldown() ? `服务器限流保护中，${formatCooldownTime()} 后恢复` : initData && storyMaster ? "已开启，点击开始或进游戏自动补全" : "已开启，等待游戏加载数据";
+      if (initData && !storyMaster && typeof ensureStoryMaster === "function") {
+        ensureStoryMaster().then((loaded) => {
+          if (loaded && !storyMaster) onStoryMaster(loaded);
+        }).catch(() => {
+        });
+      } else if (initData && storyMaster) {
+        unlockedMap = extractUnlockedEpisodes(storyMaster, initData);
+        fetchMissingList(false).then(() => emit()).catch(() => {
+        });
+      }
+      emit();
+      return getState();
+    }
+    function setToken(raw) {
+      if (typeof raw !== "string") return;
+      const clean = raw.replace(/^Bearer\s+/i, "").trim();
+      if (!clean || clean === token) return;
+      token = clean;
+      if (tokenDead && token !== tokenDead) tokenDead = "";
+      if (phase === "token_expired") {
+        phase = "idle";
+        statusText = enabled ? "登录状态已恢复" : "未开启";
+        emit();
+      }
+    }
+    function onInitData(data) {
+      if (!data || typeof data !== "object") return;
+      initData = data;
+      refreshUnlocked();
+      if (enabled && !storyMaster && typeof ensureStoryMaster === "function") {
+        setTimeout(() => {
+          if (enabled && !storyMaster) {
+            ensureStoryMaster().then((loaded) => {
+              if (loaded && !storyMaster) onStoryMaster(loaded);
+            }).catch(() => {
+            });
+          }
+        }, Math.min(3e3, autoDelayMs));
+      }
+    }
+    function onStoryMaster(data) {
+      if (!data || typeof data !== "object") return;
+      storyMaster = data;
+      refreshUnlocked();
+    }
+    function getState() {
+      return {
+        enabled,
+        running,
+        phase,
+        statusText,
+        ready: !!(initData && storyMaster),
+        hasToken: !!getActiveToken(),
+        unlockedTotal: unlockedMap.size,
+        candidateCount,
+        sessionFound,
+        sessionChecked,
+        sessionTarget,
+        refusedUntil: isInCooldown() ? refusedUntil : 0
+      };
+    }
+    function subscribe(fn) {
+      if (typeof fn !== "function") return () => {
+      };
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    }
+    return {
+      setEnabled,
+      start: start2,
+      stop,
+      setToken,
+      onInitData,
+      onStoryMaster,
+      fetchMissingList,
+      getState,
+      subscribe
+    };
+  }
+
   // client/src/network.mjs
   function decode(data) {
     if (typeof data === "string") return nativeParse(data);
@@ -740,7 +1285,7 @@
   }
   var STORY_FIELDS = /* @__PURE__ */ new Set(["speaker", "text", "choice1", "choice2", "choice3"]);
   var ASSET_VALUE = /\.(?:m4a|mp3|wav|ogg|aac|acb|awb|hca|mp4|webm|png|jpe?g|webp|gif|atlas|skel|json|plist|ttf|otf|fnt|prefab|anim|mtl|effect|bin|msgpack)(?:[?#].*)?$/i;
-  function installNetwork({ matcher, stories, catalog, collect, persist }) {
+  function installNetwork({ matcher, stories, catalog, harvester, collect, persist }) {
     const seen = /* @__PURE__ */ new WeakSet(), xhrInfo = /* @__PURE__ */ new WeakMap(), buffers = /* @__PURE__ */ new WeakSet();
     const storyTexts = /* @__PURE__ */ new Map();
     let storyTextBytes = 0;
@@ -850,6 +1395,21 @@
         busy = false;
       }
     }
+    async function ensureStoryMaster() {
+      const h = manifest2.get("story") || resources.story;
+      if (!h || !/^[a-f0-9]{48}$/.test(h) || !originalFetch) return null;
+      try {
+        const res = await originalFetch.call(gameWindow, ORIGIN + "/game/res/story/" + h + "/", { cache: "force-cache" });
+        if (!res.ok) return null;
+        const value = decode(await res.arrayBuffer());
+        if (value && typeof value === "object") {
+          harvester?.onStoryMaster?.(value);
+          return value;
+        }
+      } catch {
+      }
+      return null;
+    }
     function binary(buffer, url, type, transport, info) {
       if (!buffer || buffers.has(buffer) || !/^application\/x-msgpack(?:;|$)/i.test(type || "")) return;
       const m = url.pathname.match(/^\/game\/res\/([a-z_]+)\/([a-f0-9]{48})\/$/);
@@ -860,6 +1420,9 @@
       buffers.add(buffer);
       if (api) {
         stories.remember(info?.st_id ?? value.result?.st_id, value.result?.story_id);
+        if (info?.["x-class"] === "Player" && info?.["x-func"] === "getInitData" || value.result?.player_data?.story) {
+          harvester?.onInitData?.(value);
+        }
         for (const [r, h] of Object.entries(value.result?.resources || {})) {
           if (MSGPACK_RESOURCES.has(r) && /^[a-f0-9]{48}$/.test(h)) manifest2.set(r, h);
         }
@@ -868,6 +1431,7 @@
           recoverMessagePackResources();
         }, 15e3);
       } else {
+        if (m[1] === "story") harvester?.onStoryMaster?.(value);
         catalog?.sync(m[1], m[2], value);
         walkMaster(value, { kind: "msgpack", resource: m[1], hash: m[2], origin: ORIGIN, transport });
         resources[m[1]] = m[2];
@@ -905,19 +1469,25 @@
     const fetchInfo = /* @__PURE__ */ new WeakMap();
     const originalFetch = gameWindow.fetch;
     if (originalFetch) gameWindow.fetch = async function(input, init) {
-      let st_id;
+      let st_id, xClass, xFunc;
       try {
         const raw = typeof input === "string" ? input : input?.url ?? String(input);
         const url = allowed(raw);
         const headers = init?.headers || input?.headers;
         const header = (key) => headers?.get?.(key) ?? headers?.[key] ?? headers?.[key.toLowerCase()];
-        if (url && (/Story[./]getStoryId/i.test(url.pathname) || header("X-Class") === "Story" && header("X-Func") === "getStoryId")) {
-          st_id = decode(init?.body)?.params?.st_id;
+        if (url) {
+          const auth = header("Authorization");
+          if (typeof auth === "string" && /^Bearer\s+/i.test(auth)) harvester?.setToken?.(auth);
+          xClass = header("X-Class");
+          xFunc = header("X-Func");
+          if (/Story[./]getStoryId/i.test(url.pathname) || xClass === "Story" && xFunc === "getStoryId") {
+            st_id = decode(init?.body)?.params?.st_id;
+          }
         }
       } catch {
       }
       const res = await originalFetch.apply(this, arguments);
-      if (st_id) fetchInfo.set(res, { st_id });
+      if (st_id || xClass || xFunc) fetchInfo.set(res, { st_id, "x-class": xClass, "x-func": xFunc });
       return res;
     };
     const fetchProto = gameWindow.Response?.prototype;
@@ -930,7 +1500,8 @@
       };
     }
     const xhr = gameWindow.XMLHttpRequest?.prototype;
-    if (!xhr) return { recoverMessagePackResources };
+    const rawFetch = originalFetch ? (...args) => originalFetch.apply(gameWindow, args) : null;
+    if (!xhr) return { recoverMessagePackResources, ensureStoryMaster, rawFetch };
     const { open, send, setRequestHeader } = xhr;
     xhr.open = function(method, url, ...args) {
       xhrInfo.set(this, { url: String(url) });
@@ -939,6 +1510,9 @@
     if (setRequestHeader) xhr.setRequestHeader = function(key, value) {
       const info = xhrInfo.get(this);
       if (info && /^x-(class|func)$/i.test(key)) info[key.toLowerCase()] = value;
+      if (info && /^authorization$/i.test(key) && typeof value === "string" && /^Bearer\s+/i.test(value) && allowed(info.url)) {
+        harvester?.setToken?.(value);
+      }
       return setRequestHeader.call(this, key, value);
     };
     if (send) xhr.send = function(data) {
@@ -970,7 +1544,7 @@
         return result;
       } });
     }
-    return { recoverMessagePackResources };
+    return { recoverMessagePackResources, ensureStoryMaster, rawFetch };
   }
 
   // client/src/cocos-hook.mjs
@@ -1352,10 +1926,287 @@
   }
   var textureStats = () => ({ installed, entries: ENTRIES.length, loaded: frames.size });
 
+  // client/src/settings-ui.mjs
+  var CSS = `
+:host{all:initial;font-family:"FZZhengHei_Web","Microsoft YaHei UI","PingFang SC",system-ui,sans-serif;font-size:12px;line-height:1.5;color:#edf3fb}
+*{box-sizing:border-box}
+button{font:inherit;cursor:pointer;border:0;background:none;color:inherit}
+.al-trigger{position:fixed;left:0;top:56px;z-index:2147483640;width:30px;height:30px;padding:0;display:inline-flex;align-items:center;justify-content:center;border-radius:50%;border:1px solid rgba(116,215,199,.48);background:rgba(16,23,35,.86);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);box-shadow:0 3px 12px rgba(0,0,0,.42);transform:translateX(-15px);opacity:.52;user-select:none;transition:transform .28s cubic-bezier(.22,1,.36,1),opacity .24s ease,background-color .24s ease,border-color .24s ease,box-shadow .24s ease}
+.al-trigger:hover,.al-trigger.is-open{transform:translateX(8px);opacity:1;border-color:rgba(116,215,199,.92);background:rgba(19,30,46,.96);box-shadow:0 4px 16px rgba(116,215,199,.28),0 3px 10px rgba(0,0,0,.45)}
+.al-trigger.is-running{border-color:rgba(43,184,159,.85);opacity:.78}
+.al-gear{transition:transform .45s cubic-bezier(.22,1,.36,1);transform-origin:center}
+.al-trigger:hover .al-gear,.al-trigger.is-open .al-gear{transform:rotate(60deg)}
+.al-dot{position:absolute;right:1px;top:1px;width:6px;height:6px;border-radius:50%;background:#2bb89f;box-shadow:0 0 6px #2bb89f;display:none}
+.al-trigger.is-running .al-dot{display:block}
+.al-popover{position:fixed;left:46px;top:54px;z-index:2147483641;width:316px;max-width:calc(100vw - 58px);max-height:calc(100vh - 66px);overflow-y:auto;padding:12px;border-radius:12px;border:1px solid rgba(116,215,199,.32);background:rgba(15,22,34,.95);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);color:#edf3fb;box-shadow:0 14px 36px rgba(0,0,0,.55);transform-origin:top left;opacity:0;transform:translateX(-6px) scale(.97);pointer-events:none;transition:opacity .2s ease,transform .22s cubic-bezier(.22,1,.36,1)}
+.al-popover.is-open{opacity:1;transform:translateX(0) scale(1);pointer-events:auto}
+.row{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.head{padding-bottom:8px;border-bottom:1px solid rgba(255,255,255,.1)}
+.brand{display:flex;align-items:center;gap:7px;font-weight:600;color:#f1f5f9}
+.status-dot{width:7px;height:7px;border-radius:50%;background:#34d399;flex-shrink:0}
+.close{color:#94a3b8;padding:2px 6px;border-radius:5px}
+.close:hover{color:#fff;background:rgba(255,255,255,.08)}
+.sync-bar{padding:8px 0;border-bottom:1px solid rgba(255,255,255,.1);color:#cbd5e1}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#5eead4;font-weight:600}
+.btn-subtle{padding:4px 10px;border-radius:6px;background:rgba(255,255,255,.1);color:#f1f5f9;transition:background-color .15s}
+.btn-subtle:hover:not(:disabled){background:rgba(255,255,255,.16)}
+.btn-subtle:disabled{opacity:.45;cursor:not-allowed}
+.btn-primary{padding:4px 10px;border-radius:6px;background:#2dd4bf;color:#0f172a;font-weight:600;transition:filter .15s}
+.btn-primary:hover:not(:disabled){filter:brightness(1.08)}
+.btn-primary:disabled{opacity:.4;cursor:not-allowed}
+.section{padding-top:8px;display:flex;flex-direction:column;gap:8px}
+.title{font-weight:500;color:#f1f5f9}
+.sub{color:#94a3b8;margin-top:2px}
+.al-switch{position:relative;width:36px;height:20px;border-radius:999px;background:#2e3b4e;transition:background-color .2s ease;flex-shrink:0}
+.al-switch::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#edf3fb;transition:transform .2s cubic-bezier(.22,1,.36,1)}
+.al-switch.is-on{background:#2bb89f}
+.al-switch.is-on::after{transform:translateX(16px)}
+.box{border-radius:8px;padding:10px;display:flex;flex-direction:column;gap:6px}
+.box.hidden{display:none}
+.consent{border:1px solid rgba(251,113,133,.45);background:rgba(244,63,94,.11)}
+.consent-title{color:#fda4af;font-weight:600}
+.consent ul{margin:0;padding-left:16px;color:#e2e8f0;display:flex;flex-direction:column;gap:4px;line-height:1.42}
+.danger{color:#fda4af;font-weight:600}
+.agree{display:flex;align-items:center;gap:7px;color:#f1f5f9;cursor:pointer;padding-top:2px}
+.agree input{accent-color:#2dd4bf;margin:0}
+.actions{display:flex;justify-content:flex-end;gap:8px;padding-top:2px}
+.runner{border:1px solid rgba(45,212,191,.3);background:rgba(20,184,166,.1)}
+.bar-wrap{width:100%;height:6px;border-radius:999px;background:rgba(255,255,255,.1);overflow:hidden}
+.bar-fill{height:100%;width:0%;background:#2dd4bf;transition:width .25s ease}
+.status-text{color:#5eead4;text-align:right}
+.status-warn{color:#fda4af}
+`;
+  var HTML = `
+<button id="alTrigger" type="button" class="al-trigger" title="天使链接汉化设置" aria-label="天使链接汉化设置">
+  <span class="al-dot"></span>
+  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+    <defs>
+      <linearGradient id="alGrad" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#74d7c7" />
+        <stop offset="100%" stop-color="#acbaff" />
+      </linearGradient>
+    </defs>
+    <circle cx="12" cy="12" r="10.2" stroke="url(#alGrad)" stroke-width="1.35" stroke-opacity="0.55" />
+    <path d="M5.2 9.4C3.6 9.8 3.2 11.7 4.4 12.8C3.8 13.7 4.5 14.9 5.8 14.7" stroke="#74d7c7" stroke-width="1.35" stroke-linecap="round" />
+    <path d="M18.8 9.4C20.4 9.8 20.8 11.7 19.6 12.8C20.2 13.7 19.5 14.9 18.2 14.7" stroke="#acbaff" stroke-width="1.35" stroke-linecap="round" />
+    <g class="al-gear">
+      <path d="M12 7.2L12.8 8.4L14.2 8.1L14.5 9.5L15.9 9.9L15.5 11.3L16.6 12L15.5 12.7L15.9 14.1L14.5 14.5L14.2 15.9L12.8 15.6L12 16.8L11.2 15.6L9.8 15.9L9.5 14.5L8.1 14.1L8.5 12.7L7.4 12L8.5 11.3L8.1 9.9L9.5 9.5L9.8 8.1L11.2 8.4L12 7.2Z" stroke="url(#alGrad)" stroke-width="1.35" stroke-linejoin="round" fill="rgba(116,215,199,0.14)" />
+      <circle cx="12" cy="12" r="2.1" fill="#edf3fb" />
+    </g>
+  </svg>
+</button>
+<div id="alPopover" class="al-popover" role="dialog" aria-label="天使链接汉化设置">
+  <div class="row head">
+    <div class="brand"><span class="status-dot"></span><span>天使链接汉化 v${VERSION}</span></div>
+    <button id="btnClose" type="button" class="close" aria-label="关闭">✕</button>
+  </div>
+  <div class="row sync-bar">
+    <div>本地词库 <span id="dictCount" class="mono">0</span> 条</div>
+    <button id="btnSync" type="button" class="btn-subtle">立即同步</button>
+  </div>
+  <div class="section">
+    <div class="row">
+      <div>
+        <div class="title">补全缺失剧情（实验性）</div>
+        <div class="sub">默认关闭 · 仅读取已解锁且云端缺失的剧情</div>
+      </div>
+      <button id="storySwitch" type="button" class="al-switch" aria-label="开启补全缺失剧情"></button>
+    </div>
+    <div id="consentBox" class="box consent hidden">
+      <div class="consent-title">⚠️ 开启前请务必阅读风险提示</div>
+      <ul>
+        <li>仅读取当前账号已解锁且云端缺失的剧情文件，不修改存档、领取钻石、上传账号信息等隐私行为。</li>
+        <li>虽已做请求限速并在服务器拒绝时自动暂停，但仍属于非官方自动请求，<span class="danger">存在被官方限流、风控，严重甚至封号的潜在风险</span>，请自行评估。</li>
+      </ul>
+      <label class="agree">
+        <input id="chkAgree" type="checkbox" />
+        <span>我已知晓上述风险</span>
+      </label>
+      <div class="actions">
+        <button id="btnCancelConsent" type="button" class="btn-subtle">取消</button>
+        <button id="btnConfirmConsent" type="button" class="btn-primary" disabled>确认开启</button>
+      </div>
+    </div>
+    <div id="runnerBox" class="box runner hidden">
+      <div class="row">
+        <span id="missingText">等待游戏加载数据</span>
+        <span id="statusText" class="status-text">待命</span>
+      </div>
+      <div class="bar-wrap"><div id="barFill" class="bar-fill"></div></div>
+      <div class="row">
+        <span id="progressText" class="sub">本轮已补齐 0 话</span>
+        <button id="btnRun" type="button" class="btn-primary">开始补全</button>
+      </div>
+    </div>
+  </div>
+</div>
+`;
+  function installSettingsUI({ sync, harvester, onManualSync }) {
+    let mounted = false;
+    let isOpen = false;
+    let host = null;
+    let els = null;
+    function render(state = harvester.getState()) {
+      if (!els) return;
+      const stats = sync.stats();
+      els.dictCount.textContent = Number(stats.dictionary || 0).toLocaleString("en-US");
+      els.trigger.classList.toggle("is-open", isOpen);
+      els.trigger.classList.toggle("is-running", state.running);
+      els.popover.classList.toggle("is-open", isOpen);
+      els.storySwitch.classList.toggle("is-on", state.enabled);
+      if (state.enabled) {
+        els.consentBox.classList.add("hidden");
+        els.runnerBox.classList.remove("hidden");
+      } else {
+        els.runnerBox.classList.add("hidden");
+      }
+      if (!state.ready) {
+        els.missingText.textContent = "等待进入游戏加载数据";
+      } else {
+        els.missingText.textContent = `已解锁且云端缺失：${state.candidateCount} 话`;
+      }
+      els.statusText.textContent = state.statusText || "待命";
+      const warn = ["cooldown", "token_expired", "error", "maintenance"].includes(state.phase);
+      els.statusText.className = warn ? "status-text status-warn" : "status-text";
+      const pct = state.sessionTarget > 0 ? Math.min(100, Math.round(state.sessionChecked / state.sessionTarget * 100)) : state.phase === "done" ? 100 : 0;
+      els.barFill.style.width = `${pct}%`;
+      els.progressText.textContent = state.sessionTarget > 0 ? `本轮已补齐 ${state.sessionFound} / ${state.sessionTarget} 话` : `本轮已补齐 ${state.sessionFound} 话`;
+      if (state.running) {
+        els.btnRun.textContent = "暂停";
+        els.btnRun.disabled = false;
+      } else if (state.phase === "cooldown") {
+        els.btnRun.textContent = "冷却中";
+        els.btnRun.disabled = true;
+      } else if (state.phase === "done") {
+        els.btnRun.textContent = "重新检测";
+        els.btnRun.disabled = !state.ready;
+      } else {
+        els.btnRun.textContent = state.sessionFound > 0 && state.candidateCount > 0 ? "继续补全" : "开始补全";
+        els.btnRun.disabled = !state.ready;
+      }
+    }
+    function setOpen(next) {
+      isOpen = !!next;
+      if (isOpen && harvester.getState().enabled && harvester.getState().ready && !harvester.getState().running) {
+        harvester.fetchMissingList(false).then(() => render()).catch(() => {
+        });
+      }
+      render();
+    }
+    function mount() {
+      if (mounted || !gameWindow.document?.body || typeof gameWindow.document.createElement !== "function") return false;
+      const probe = gameWindow.document.createElement("div");
+      if (typeof probe.attachShadow !== "function" || typeof probe.addEventListener !== "function") return false;
+      mounted = true;
+      host = probe;
+      host.id = "angel-link-settings-host";
+      const shadow = host.attachShadow({ mode: "open" });
+      const style = gameWindow.document.createElement("style");
+      style.textContent = CSS;
+      const wrap = gameWindow.document.createElement("div");
+      wrap.innerHTML = HTML;
+      shadow.appendChild(style);
+      shadow.appendChild(wrap);
+      gameWindow.document.body.appendChild(host);
+      const $ = (id) => shadow.getElementById(id);
+      els = {
+        trigger: $("alTrigger"),
+        popover: $("alPopover"),
+        btnClose: $("btnClose"),
+        dictCount: $("dictCount"),
+        btnSync: $("btnSync"),
+        storySwitch: $("storySwitch"),
+        consentBox: $("consentBox"),
+        chkAgree: $("chkAgree"),
+        btnCancelConsent: $("btnCancelConsent"),
+        btnConfirmConsent: $("btnConfirmConsent"),
+        runnerBox: $("runnerBox"),
+        missingText: $("missingText"),
+        statusText: $("statusText"),
+        barFill: $("barFill"),
+        progressText: $("progressText"),
+        btnRun: $("btnRun")
+      };
+      els.trigger.addEventListener("click", (e) => {
+        e.stopPropagation();
+        setOpen(!isOpen);
+      });
+      els.btnClose.addEventListener("click", () => setOpen(false));
+      els.popover.addEventListener("click", (e) => e.stopPropagation());
+      gameWindow.document.addEventListener?.("click", (e) => {
+        if (isOpen && !e?.composedPath?.().includes(host)) setOpen(false);
+      });
+      els.btnSync.addEventListener("click", async () => {
+        if (els.btnSync.disabled) return;
+        els.btnSync.disabled = true;
+        els.btnSync.textContent = "同步中…";
+        try {
+          await onManualSync?.();
+          els.btnSync.textContent = "已同步 ✓";
+        } catch {
+          els.btnSync.textContent = "同步失败";
+        } finally {
+          render();
+          setTimeout(() => {
+            if (!els) return;
+            els.btnSync.disabled = false;
+            els.btnSync.textContent = "立即同步";
+          }, 1400);
+        }
+      });
+      els.storySwitch.addEventListener("click", () => {
+        const st = harvester.getState();
+        if (st.enabled) {
+          harvester.setEnabled(false);
+          els.consentBox.classList.add("hidden");
+        } else {
+          els.chkAgree.checked = false;
+          els.btnConfirmConsent.disabled = true;
+          els.consentBox.classList.toggle("hidden");
+        }
+        render();
+      });
+      els.chkAgree.addEventListener("change", () => {
+        els.btnConfirmConsent.disabled = !els.chkAgree.checked;
+      });
+      els.btnCancelConsent.addEventListener("click", () => {
+        els.consentBox.classList.add("hidden");
+      });
+      els.btnConfirmConsent.addEventListener("click", () => {
+        if (!els.chkAgree.checked) return;
+        harvester.setEnabled(true);
+        render();
+      });
+      els.btnRun.addEventListener("click", () => {
+        const st = harvester.getState();
+        if (st.running) harvester.stop();
+        else harvester.start({ manual: true });
+      });
+      harvester.subscribe(render);
+      render();
+      return true;
+    }
+    if (gameWindow.document?.readyState === "complete" || gameWindow.document?.readyState === "interactive") mount();
+    else if (typeof gameWindow.addEventListener === "function") {
+      gameWindow.addEventListener("DOMContentLoaded", mount);
+      gameWindow.addEventListener("load", mount);
+    }
+    if (typeof gameWindow.addEventListener === "function") {
+      gameWindow.addEventListener("keydown", (e) => {
+        if (!e.ctrlKey || !e.altKey || e.repeat) return;
+        if (e.code === "KeyS" || e.key?.toLowerCase() === "s") {
+          e.preventDefault?.();
+          setOpen(!isOpen);
+        }
+      });
+    }
+    return { mount, setOpen, render, isOpen: () => isOpen };
+  }
+
   // client/src/diagnostics.mjs
-  function installDiagnostics(sync, stories, cocos) {
+  function installDiagnostics(sync, stories, cocos, harvester) {
     const api = {
-      getStats: () => ({ ...sync.stats(), textures: textureStats() }),
+      getStats: () => ({ ...sync.stats(), textures: textureStats(), harvester: harvester?.getState?.() }),
       getUnverified: sync.getUnverified,
       getStoryUrls: stories.stats,
       auditScene: cocos.auditScene
@@ -1396,12 +2247,22 @@
     const dict = dictionary(), matcher = createMatcher(dict), sync = createSync(dict, matcher, notify);
     const stories = createStoryCollector(request, notify);
     const catalog = createCatalogSync(request);
+    let netApi = null;
+    const harvester = createStoryHarvester({
+      requestApi: request,
+      stories,
+      notify,
+      rawFetch: (...args) => (netApi?.rawFetch || gameWindow.fetch).apply(gameWindow, args),
+      ensureStoryMaster: () => netApi?.ensureStoryMaster?.()
+    });
     const cocos = installCocos(matcher, sync.sample, installTextures, refreshTextures);
-    const network = installNetwork({ matcher, stories, catalog, ...sync });
+    const network = installNetwork({ matcher, stories, catalog, harvester, ...sync });
+    netApi = network;
     const syncWithCloud = () => sync.syncWithCloud(cocos.refreshScene);
-    syncWithCloud();
+    const settingsUI = installSettingsUI({ sync, harvester, onManualSync: syncWithCloud });
+    syncWithCloud().finally(() => settingsUI.render());
     sync.checkVersion();
-    installDiagnostics(sync, stories, cocos);
+    installDiagnostics(sync, stories, cocos, harvester);
     setInterval(syncWithCloud, 3e5);
     setInterval(network.recoverMessagePackResources, 3e5);
     if (gameWindow.__ANGEL_LINK_TEST_HOOKS__) Object.assign(gameWindow.__ANGEL_LINK_TEST_HOOKS__, {
@@ -1414,6 +2275,8 @@
       createNotifier,
       installCocosTextHooks: cocos.install,
       refreshCocosSceneText: cocos.refreshScene,
+      harvester,
+      settingsUI,
       ...network
     });
   }
