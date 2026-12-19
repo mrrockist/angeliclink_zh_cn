@@ -3,7 +3,7 @@
 // @name:zh-CN   天使链接简体中文汉化
 // @name:zh-TW   天使鏈接簡體中文漢化
 // @namespace    http://tampermonkey.net/
-// @version      2.1.0
+// @version      2.1.1
 // @description  DMM Game エンジェリックリンク (天使链接) 汉化脚本
 // @description:zh-CN DMM Game エンジェリックリンク (天使链接) 汉化脚本
 // @description:zh-TW DMM Game エンジェリックリンク (天使鏈接) 漢化腳本
@@ -24,7 +24,7 @@
 
 (() => {
   // client/src/config.mjs
-  var VERSION = "2.1.0";
+  var VERSION = "2.1.1";
   var API_URL = "https://angel-link-api.mrrockist.workers.dev";
   var UPLOAD_PROTOCOL = 4;
   var ORIGIN = "https://ancl.jp";
@@ -85,13 +85,16 @@
   var normalize = (s) => s.normalize("NFC").replace(/\r\n?/g, "\n").replace(/[ \t\u00a0\u3000]+$/gm, "");
   var variant = (s) => normalize(s).replace(/^[ \u3000\u00a0]+/gm, "").replace(/[ \u00a0\u3000]+/g, " ").replace(/[~〜]/g, "～").replace(/\?/g, "？").replace(/!/g, "！").replace(/：/g, ":");
   var tag = /(<\/?(?:color|c|b|i|u|size|outline|br)(?:[=\s][^<>]*)?\/?>)/ig;
+  var NUMERIC_TEMPLATE = /^(?:\$\d+(?:章|位|話|话|日目|日前|時間前|月前|ターン(?:まで|経過後)?|回合|回|個|件|人|体|枚|本)(?:～\$\d+(?:位|話|话|日目|日前|時間前|月前|日|回))?)+$/;
+  var NUMERIC_CAPTURE = "([+\\-−]?[0-9０-９][0-9０-９,]*(?:\\.[0-9０-９]+)?)";
   function template(key, cn) {
     const groups = /* @__PURE__ */ new Map();
+    const capture = NUMERIC_TEMPLATE.test(key) ? NUMERIC_CAPTURE : "([\\s\\S]+?)";
     const pattern = key.split(/(\$\d+)/g).map((part) => {
       if (!/^\$\d+$/.test(part)) return part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       if (groups.has(part)) return "(?:\\" + groups.get(part) + ")";
       groups.set(part, groups.size + 1);
-      return "([\\s\\S]+?)";
+      return capture;
     }).join("");
     return { regex: new RegExp("^" + pattern + "$"), groups, cn };
   }
@@ -1285,7 +1288,7 @@
   }
   var STORY_FIELDS = /* @__PURE__ */ new Set(["speaker", "text", "choice1", "choice2", "choice3"]);
   var ASSET_VALUE = /\.(?:m4a|mp3|wav|ogg|aac|acb|awb|hca|mp4|webm|png|jpe?g|webp|gif|atlas|skel|json|plist|ttf|otf|fnt|prefab|anim|mtl|effect|bin|msgpack)(?:[?#].*)?$/i;
-  function installNetwork({ matcher, stories, catalog, harvester, collect, persist }) {
+  function installNetwork({ matcher, stories, catalog, harvester, onStoryTranslated, collect, persist }) {
     const seen = /* @__PURE__ */ new WeakSet(), xhrInfo = /* @__PURE__ */ new WeakMap(), buffers = /* @__PURE__ */ new WeakSet();
     const storyTexts = /* @__PURE__ */ new Map();
     let storyTextBytes = 0;
@@ -1319,7 +1322,10 @@
           const value = row[field];
           if (typeof value !== "string" || !value.trim()) continue;
           const translated = matcher.translate(value);
-          if (translated !== void 0) row[field] = translated;
+          if (translated !== void 0) {
+            row[field] = translated;
+            if (field === "text") onStoryTranslated?.(translated);
+          }
         }
       }
     }
@@ -1558,9 +1564,39 @@
     for (let depth = 0; node && depth < 32; depth++, node = node.parent) if (node.name === "QST_match") return true;
     return false;
   }
+  function isStoryDialogueComponent(component) {
+    const node = component?.node;
+    if (!node || !/^Txt[NSL]$/.test(node.name)) return false;
+    return node.parent?.name === "Balloon" && node.parent?.parent?.name === "BalloonCol";
+  }
   function installCocos(matcher, sample, installTextures2, refreshTextures2) {
     const sources = /* @__PURE__ */ new WeakMap(), installed2 = /* @__PURE__ */ new WeakSet(), assemblers = /* @__PURE__ */ new WeakSet();
+    const storyDialogues = /* @__PURE__ */ new Set(), activeStoryLine = /* @__PURE__ */ new WeakMap();
+    const compact = (s) => s.replace(/[\r\n]+/g, "");
     let cocosRenderDepth = 0, listening = false;
+    function markTranslatedStory(text) {
+      if (typeof text !== "string") return;
+      const key = compact(text);
+      if (!key) return;
+      if (storyDialogues.has(key)) storyDialogues.delete(key);
+      storyDialogues.add(key);
+      if (storyDialogues.size > 500) storyDialogues.delete(storyDialogues.values().next().value);
+    }
+    function isTranslatedStoryPrefix(component, text) {
+      if (!isStoryDialogueComponent(component)) return false;
+      const key = compact(text);
+      if (!key) return false;
+      const active = activeStoryLine.get(component);
+      if (active && active.startsWith(key)) return true;
+      for (const line of storyDialogues) {
+        if (line.startsWith(key)) {
+          activeStoryLine.set(component, line);
+          return true;
+        }
+      }
+      activeStoryLine.delete(component);
+      return false;
+    }
     function guarded(fn, that, args) {
       cocosRenderDepth++;
       try {
@@ -1582,7 +1618,7 @@
       guardAssembler(component);
       const prior = sources.get(component);
       const source = prior && prior.rendered === value ? prior.source : value;
-      if (typeof source !== "string" || isOpponentNameComponent(component)) {
+      if (typeof source !== "string" || isOpponentNameComponent(component) || isTranslatedStoryPrefix(component, source)) {
         sources.delete(component);
         return guarded(setter, component, [source]);
       }
@@ -1702,7 +1738,7 @@
         return original.call(this, translated ?? text, ...args);
       };
     }
-    return { refreshScene, auditScene, install };
+    return { refreshScene, auditScene, install, markTranslatedStory };
   }
 
   // client/src/ui-textures.mjs
@@ -2256,7 +2292,7 @@ button{font:inherit;cursor:pointer;border:0;background:none;color:inherit}
       ensureStoryMaster: () => netApi?.ensureStoryMaster?.()
     });
     const cocos = installCocos(matcher, sync.sample, installTextures, refreshTextures);
-    const network = installNetwork({ matcher, stories, catalog, harvester, ...sync });
+    const network = installNetwork({ matcher, stories, catalog, harvester, onStoryTranslated: cocos.markTranslatedStory, ...sync });
     netApi = network;
     const syncWithCloud = () => sync.syncWithCloud(cocos.refreshScene);
     const settingsUI = installSettingsUI({ sync, harvester, onManualSync: syncWithCloud });
