@@ -3,7 +3,7 @@
 // @name:zh-CN   天使链接简体中文汉化
 // @name:zh-TW   天使鏈接簡體中文漢化
 // @namespace    http://tampermonkey.net/
-// @version      2.1.1
+// @version      2.1.2
 // @description  DMM Game エンジェリックリンク (天使链接) 汉化脚本
 // @description:zh-CN DMM Game エンジェリックリンク (天使链接) 汉化脚本
 // @description:zh-TW DMM Game エンジェリックリンク (天使鏈接) 漢化腳本
@@ -12,6 +12,8 @@
 // @icon         https://p.dmm.com/p/general/favicon.ico
 // @grant        GM_setValue
 // @grant        GM_getValue
+// @grant        GM_registerMenuCommand
+// @grant        GM_unregisterMenuCommand
 // @grant        GM_info
 // @grant        unsafeWindow
 // @run-at       document-start
@@ -24,7 +26,7 @@
 
 (() => {
   // client/src/config.mjs
-  var VERSION = "2.1.1";
+  var VERSION = "2.1.2";
   var API_URL = "https://angel-link-api.mrrockist.workers.dev";
   var UPLOAD_PROTOCOL = 4;
   var ORIGIN = "https://ancl.jp";
@@ -1970,12 +1972,14 @@ button{font:inherit;cursor:pointer;border:0;background:none;color:inherit}
 .al-trigger{position:fixed;left:0;top:56px;z-index:2147483640;width:30px;height:30px;padding:0;display:inline-flex;align-items:center;justify-content:center;border-radius:50%;border:1px solid rgba(116,215,199,.48);background:rgba(16,23,35,.86);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);box-shadow:0 3px 12px rgba(0,0,0,.42);transform:translateX(-15px);opacity:.52;user-select:none;transition:transform .28s cubic-bezier(.22,1,.36,1),opacity .24s ease,background-color .24s ease,border-color .24s ease,box-shadow .24s ease}
 .al-trigger:hover,.al-trigger.is-open{transform:translateX(8px);opacity:1;border-color:rgba(116,215,199,.92);background:rgba(19,30,46,.96);box-shadow:0 4px 16px rgba(116,215,199,.28),0 3px 10px rgba(0,0,0,.45)}
 .al-trigger.is-running{border-color:rgba(43,184,159,.85);opacity:.78}
+.al-trigger.is-hidden{display:none}
 .al-gear{transition:transform .45s cubic-bezier(.22,1,.36,1);transform-origin:center}
 .al-trigger:hover .al-gear,.al-trigger.is-open .al-gear{transform:rotate(60deg)}
 .al-dot{position:absolute;right:1px;top:1px;width:6px;height:6px;border-radius:50%;background:#2bb89f;box-shadow:0 0 6px #2bb89f;display:none}
 .al-trigger.is-running .al-dot{display:block}
 .al-popover{position:fixed;left:46px;top:54px;z-index:2147483641;width:316px;max-width:calc(100vw - 58px);max-height:calc(100vh - 66px);overflow-y:auto;padding:12px;border-radius:12px;border:1px solid rgba(116,215,199,.32);background:rgba(15,22,34,.95);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);color:#edf3fb;box-shadow:0 14px 36px rgba(0,0,0,.55);transform-origin:top left;opacity:0;transform:translateX(-6px) scale(.97);pointer-events:none;transition:opacity .2s ease,transform .22s cubic-bezier(.22,1,.36,1)}
 .al-popover.is-open{opacity:1;transform:translateX(0) scale(1);pointer-events:auto}
+.al-popover.no-badge{left:15px}
 .row{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .head{padding-bottom:8px;border-bottom:1px solid rgba(255,255,255,.1)}
 .brand{display:flex;align-items:center;gap:7px;font-weight:600;color:#f1f5f9}
@@ -2077,18 +2081,61 @@ button{font:inherit;cursor:pointer;border:0;background:none;color:inherit}
   </div>
 </div>
 `;
-  function installSettingsUI({ sync, harvester, onManualSync }) {
+  function installSettingsUI({ sync, harvester, onManualSync, notify }) {
     let mounted = false;
     let isOpen = false;
+    let badgeHidden = Boolean(get("hide_floating_badge", false));
+    let toggleMenuId = null;
+    let openMenuId = null;
     let host = null;
     let els = null;
+    function syncMenu(initial = false) {
+      if (typeof GM_registerMenuCommand !== "function") return;
+      const canUnregister = typeof GM_unregisterMenuCommand === "function";
+      if (!initial && !canUnregister) return;
+      if (canUnregister) {
+        if (toggleMenuId != null) {
+          try {
+            GM_unregisterMenuCommand(toggleMenuId);
+          } catch {
+          }
+          toggleMenuId = null;
+        }
+        if (openMenuId != null) {
+          try {
+            GM_unregisterMenuCommand(openMenuId);
+          } catch {
+          }
+          openMenuId = null;
+        }
+      }
+      const label = canUnregister ? badgeHidden ? "⬜ 显示悬浮球" : "✅ 显示悬浮球" : "显示/隐藏悬浮球";
+      toggleMenuId = GM_registerMenuCommand(label, () => setBadgeHidden(!badgeHidden, { announce: true }));
+      openMenuId = GM_registerMenuCommand("⚙️ 打开汉化设置", () => setOpen(!isOpen));
+    }
+    function setBadgeHidden(next, { announce = false } = {}) {
+      badgeHidden = Boolean(next);
+      set("hide_floating_badge", badgeHidden);
+      if (badgeHidden) isOpen = false;
+      syncMenu(false);
+      render();
+      if (announce) {
+        notify?.push(
+          badgeHidden ? "已隐藏悬浮球（可在油猴菜单中重新开启）" : "已显示悬浮球",
+          "#03A9F4",
+          2600
+        );
+      }
+    }
     function render(state = harvester.getState()) {
       if (!els) return;
       const stats = sync.stats();
       els.dictCount.textContent = Number(stats.dictionary || 0).toLocaleString("en-US");
       els.trigger.classList.toggle("is-open", isOpen);
       els.trigger.classList.toggle("is-running", state.running);
+      els.trigger.classList.toggle("is-hidden", badgeHidden);
       els.popover.classList.toggle("is-open", isOpen);
+      els.popover.classList.toggle("no-badge", badgeHidden);
       els.storySwitch.classList.toggle("is-on", state.enabled);
       if (state.enabled) {
         els.consentBox.classList.add("hidden");
@@ -2236,7 +2283,8 @@ button{font:inherit;cursor:pointer;border:0;background:none;color:inherit}
         }
       });
     }
-    return { mount, setOpen, render, isOpen: () => isOpen };
+    syncMenu(true);
+    return { mount, setOpen, render, setBadgeHidden, isOpen: () => isOpen, isBadgeHidden: () => badgeHidden };
   }
 
   // client/src/diagnostics.mjs
@@ -2295,7 +2343,7 @@ button{font:inherit;cursor:pointer;border:0;background:none;color:inherit}
     const network = installNetwork({ matcher, stories, catalog, harvester, onStoryTranslated: cocos.markTranslatedStory, ...sync });
     netApi = network;
     const syncWithCloud = () => sync.syncWithCloud(cocos.refreshScene);
-    const settingsUI = installSettingsUI({ sync, harvester, onManualSync: syncWithCloud });
+    const settingsUI = installSettingsUI({ sync, harvester, onManualSync: syncWithCloud, notify });
     syncWithCloud().finally(() => settingsUI.render());
     sync.checkVersion();
     installDiagnostics(sync, stories, cocos, harvester);
