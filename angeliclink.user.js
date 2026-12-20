@@ -3,7 +3,7 @@
 // @name:zh-CN   天使链接简体中文汉化
 // @name:zh-TW   天使鏈接簡體中文漢化
 // @namespace    http://tampermonkey.net/
-// @version      2.1.2
+// @version      2.1.3
 // @description  DMM Game エンジェリックリンク (天使链接) 汉化脚本
 // @description:zh-CN DMM Game エンジェリックリンク (天使链接) 汉化脚本
 // @description:zh-TW DMM Game エンジェリックリンク (天使鏈接) 漢化腳本
@@ -26,7 +26,7 @@
 
 (() => {
   // client/src/config.mjs
-  var VERSION = "2.1.2";
+  var VERSION = "2.1.3";
   var API_URL = "https://angel-link-api.mrrockist.workers.dev";
   var UPLOAD_PROTOCOL = 4;
   var ORIGIN = "https://ancl.jp";
@@ -1290,6 +1290,14 @@
   }
   var STORY_FIELDS = /* @__PURE__ */ new Set(["speaker", "text", "choice1", "choice2", "choice3"]);
   var ASSET_VALUE = /\.(?:m4a|mp3|wav|ogg|aac|acb|awb|hca|mp4|webm|png|jpe?g|webp|gif|atlas|skel|json|plist|ttf|otf|fnt|prefab|anim|mtl|effect|bin|msgpack)(?:[?#].*)?$/i;
+  var PLAYABLE_CHARA_ID = /^\d{3}[A-Z0-9]{3}$/;
+  function assetJsonLocation(url) {
+    if (url.origin !== ORIGIN || url.username || url.password) return;
+    let m = url.pathname.match(/^\/img\/game\/asset\/event\/([\w-]+)\/left_chara\.json$/);
+    if (m) return { kind: "left_chara", event_id: m[1] };
+    m = url.pathname.match(/^\/img\/game\/asset\/text\/molab\/(molab_left_s\d+)\.json$/);
+    if (m) return { kind: "molab_left", stem: m[1] };
+  }
   function installNetwork({ matcher, stories, catalog, harvester, onStoryTranslated, collect, persist }) {
     const seen = /* @__PURE__ */ new WeakSet(), xhrInfo = /* @__PURE__ */ new WeakMap(), buffers = /* @__PURE__ */ new WeakSet();
     const storyTexts = /* @__PURE__ */ new Map();
@@ -1369,13 +1377,73 @@
       visit(root, []);
       persist();
     }
+    function collectTextIfMissing(text, source) {
+      if (typeof text !== "string" || !text.trim() || ASSET_VALUE.test(text.trim()) || !japanese(text)) return;
+      if (matcher.translate(text) === void 0 && !matcher.isTranslated(text)) collect(text, source);
+    }
+    function collectAssetJson(asset, data, transport) {
+      if (asset.kind === "left_chara") {
+        if (!data || typeof data !== "object" || Array.isArray(data)) return;
+        for (const [section, val] of Object.entries(data)) {
+          if (section === "howto" && Array.isArray(val)) {
+            for (let i = 0; i < val.length; i++) {
+              const row = val[i];
+              if (!Array.isArray(row)) continue;
+              collectTextIfMissing(row[3], { kind: "json", origin: ORIGIN, transport, path: ["left_chara", asset.event_id, "howto", i, "speaker"] });
+              collectTextIfMissing(row[4], { kind: "json", origin: ORIGIN, transport, path: ["left_chara", asset.event_id, "howto", i, "text"] });
+            }
+          } else if (val && typeof val === "object" && !Array.isArray(val)) {
+            const cid = typeof val.chara_id === "string" && PLAYABLE_CHARA_ID.test(val.chara_id) ? val.chara_id : null;
+            const context = cid ? { module: "chara", entity_id: cid } : void 0;
+            collectTextIfMissing(val.text, { kind: "json", origin: ORIGIN, transport, path: ["left_chara", asset.event_id, section, "text"], ...context ? { context } : {} });
+          }
+        }
+        persist();
+        return;
+      }
+      if (asset.kind === "molab_left" && Array.isArray(data)) {
+        for (let i = 0; i < data.length; i++) {
+          const row = data[i];
+          if (!row || typeof row !== "object") continue;
+          const cid = typeof row.id === "string" && PLAYABLE_CHARA_ID.test(row.id) ? row.id : null;
+          const context = cid ? { module: "chara", entity_id: cid } : void 0;
+          collectTextIfMissing(row.text, { kind: "json", origin: ORIGIN, transport, path: ["molab_left", asset.stem, i, "text"], ...context ? { context } : {} });
+        }
+        persist();
+      }
+    }
+    function collectBirthdayBonus(cal, transport) {
+      if (!Array.isArray(cal)) return;
+      let touched = false;
+      for (let i = 0; i < cal.length; i++) {
+        const disp = cal[i]?.display;
+        if (!disp || typeof disp !== "object") continue;
+        const cid = typeof disp.chara_id === "string" && PLAYABLE_CHARA_ID.test(disp.chara_id) ? disp.chara_id : null;
+        const context = cid ? { module: "chara", entity_id: cid } : void 0;
+        if (typeof disp.msg === "string" && disp.msg.trim() && japanese(disp.msg)) {
+          collectTextIfMissing(disp.msg, { kind: "json", origin: ORIGIN, transport, path: ["birthday_bonus", cid || String(i), "msg"], ...context ? { context } : {} });
+          touched = true;
+        }
+      }
+      if (touched) persist();
+    }
     function responseData(result, url, transport, info = {}, replace = true, rawText = null) {
       if (!result || typeof result !== "object" || seen.has(result)) return;
       seen.add(result);
       if (info?.st_id || result.result?.story_id) {
         stories.remember(info?.st_id ?? result.params?.st_id ?? result.result?.st_id ?? result.st_id, result.result?.story_id);
       }
-      if (url.pathname.startsWith("/game/api/")) return;
+      if (url.pathname.startsWith("/game/api/")) {
+        if (Array.isArray(result.result?.bonus?.calendar?.data)) {
+          collectBirthdayBonus(result.result.bonus.calendar.data, transport);
+        }
+        return;
+      }
+      const asset = assetJsonLocation(url);
+      if (asset) {
+        collectAssetJson(asset, result, transport);
+        return;
+      }
       const location = storyLocation(url);
       if (!location) return;
       const item = stories.inspect(location, result);
@@ -1431,6 +1499,9 @@
         if (info?.["x-class"] === "Player" && info?.["x-func"] === "getInitData" || value.result?.player_data?.story) {
           harvester?.onInitData?.(value);
         }
+        if (Array.isArray(value.result?.bonus?.calendar?.data)) {
+          collectBirthdayBonus(value.result.bonus.calendar.data, transport.replace("msgpack", "json"));
+        }
         for (const [r, h] of Object.entries(value.result?.resources || {})) {
           if (MSGPACK_RESOURCES.has(r) && /^[a-f0-9]{48}$/.test(h)) manifest2.set(r, h);
         }
@@ -1451,12 +1522,12 @@
         const url = allowed(raw);
         if (!url) return;
         if (transport.endsWith("msgpack")) {
-          if (storyLocation(url) && gameWindow.TextDecoder) {
+          if ((storyLocation(url) || assetJsonLocation(url)) && gameWindow.TextDecoder) {
             const decodedText = new gameWindow.TextDecoder().decode(result);
             responseData(nativeParse(decodedText), url, transport.replace("msgpack", "text"), info, false, decodedText);
           } else binary(result, url, contentType, transport, info);
         } else if (typeof result === "string") {
-          if (!storyLocation(url) && !url.pathname.startsWith("/game/api/")) return;
+          if (!storyLocation(url) && !assetJsonLocation(url) && !url.pathname.startsWith("/game/api/")) return;
           if (result.length > 32 * 1024 * 1024 || !/^\s*[[{]/.test(result) || info?.lastText === result) return;
           if (info) info.lastText = result;
           responseData(nativeParse(result), url, transport, info, false, result);
