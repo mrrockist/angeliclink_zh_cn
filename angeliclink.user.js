@@ -3,18 +3,15 @@
 // @name:zh-CN   天使链接简体中文汉化
 // @name:zh-TW   天使鏈接簡體中文漢化
 // @namespace    http://tampermonkey.net/
-// @version      2.1.4
+// @version      2.1.5
 // @description  DMM Game エンジェリックリンク (天使链接) 汉化脚本
 // @description:zh-CN DMM Game エンジェリックリンク (天使链接) 汉化脚本
 // @description:zh-TW DMM Game エンジェリックリンク (天使鏈接) 漢化腳本
 // @author       mrrockist
 // @match        https://ancl.jp/game/pc/start/*
 // @icon         https://p.dmm.com/p/general/favicon.ico
-// @grant        GM_setValue
-// @grant        GM_getValue
-// @grant        GM_unregisterMenuCommand
 // @grant        GM_registerMenuCommand
-// @grant        GM_deleteValue
+// @grant        GM_unregisterMenuCommand
 // @grant        GM_info
 // @grant        unsafeWindow
 // @run-at       document-start
@@ -27,7 +24,7 @@
 
 (() => {
   // client/src/config.mjs
-  var VERSION = "2.1.4";
+  var VERSION = "2.1.5";
   var API_URL = "https://angel-link-api.mrrockist.workers.dev";
   var UPLOAD_PROTOCOL = 4;
   var ORIGIN = "https://ancl.jp";
@@ -66,30 +63,37 @@
   var IDB_NAME = "angel_link_v2_cache";
   var IDB_STORE = "kv";
   var IDB_DICT_KEY = "local_dict";
-  var LEGACY_BLOAT_KEYS = [
-    "angel_link_local_dict",
-    PREFIX + "local_dict",
-    "angel_link_untranslated",
-    "angel_link_submitted_v3",
-    "angel_link_waiting_sources_v3"
-  ];
+  var memStore = /* @__PURE__ */ new Map();
   var dbPromise = null;
+  function pageStorage() {
+    try {
+      return gameWindow.localStorage || null;
+    } catch {
+      return null;
+    }
+  }
   function get(key, fallback) {
-    return typeof GM_getValue === "function" ? GM_getValue(PREFIX + key, fallback) : fallback;
-  }
-  function set(key, value) {
-    if (typeof GM_setValue === "function") GM_setValue(PREFIX + key, value);
-  }
-  function delRaw(fullKey) {
-    if (typeof GM_deleteValue === "function") {
+    const full = PREFIX + key;
+    const store = pageStorage();
+    if (store) {
       try {
-        GM_deleteValue(fullKey);
+        const raw = store.getItem(full);
+        if (raw !== null && raw !== void 0) return nativeParse(raw);
       } catch {
       }
     }
+    return memStore.has(full) ? memStore.get(full) : fallback;
   }
-  function purgeLegacyGmStorage() {
-    for (const key of LEGACY_BLOAT_KEYS) delRaw(key);
+  function set(key, value) {
+    const full = PREFIX + key;
+    memStore.set(full, value);
+    const store = pageStorage();
+    if (store) {
+      try {
+        store.setItem(full, JSON.stringify(value));
+      } catch {
+      }
+    }
   }
   function openDb() {
     const idb = gameWindow.indexedDB;
@@ -181,9 +185,6 @@
           tx.onerror = () => done(false);
           tx.onabort = () => done(false);
           const req = tx.objectStore(IDB_STORE).put(serialized, IDB_DICT_KEY);
-          if (req && typeof tx.oncomplete !== "function") {
-            req.onsuccess = () => done(true);
-          }
           if (req) req.onerror = () => done(false);
         } catch {
           resolve(false);
@@ -191,35 +192,16 @@
       });
     });
   }
-  function readLegacyGmDict() {
-    if (typeof GM_getValue !== "function") return null;
-    const v2 = GM_getValue(PREFIX + "local_dict", null);
-    if (v2 && typeof v2 === "object" && !Array.isArray(v2) && Object.keys(v2).length) return v2;
-    const legacy = GM_getValue("angel_link_local_dict", null);
-    if (legacy && typeof legacy === "object" && !Array.isArray(legacy) && Object.keys(legacy).length) return legacy;
-    return null;
-  }
   function dictionary() {
-    const dict = /* @__PURE__ */ Object.create(null);
-    const legacy = readLegacyGmDict();
-    if (legacy) Object.assign(dict, legacy);
-    return dict;
+    return /* @__PURE__ */ Object.create(null);
   }
   async function hydrateDict(dict, onLoaded) {
-    const hadLegacy = Boolean(readLegacyGmDict());
     const stored = await idbReadDict();
     if (stored && Object.keys(stored).length) {
       for (const k of Object.keys(dict)) delete dict[k];
       Object.assign(dict, stored);
       onLoaded?.(dict);
-    } else if (Object.keys(dict).length) {
-      await saveDict(dict);
     }
-    if (hadLegacy || !get("gm_bloat_purged", false)) {
-      purgeLegacyGmStorage();
-      set("gm_bloat_purged", true);
-    }
-    if (!get("bootstrapped", false)) set("bootstrapped", true);
     return dict;
   }
 
@@ -419,7 +401,7 @@
   }
   function createSync(dict, matcher, notify, dictReady = Promise.resolve(dict)) {
     const pushMsg = (text, color, duration) => notify?.push(text, color, duration);
-    const submitted = new Set(get("submitted", []).slice(-8e3)), queue = /* @__PURE__ */ new Map();
+    const submitted = new Set(get("submitted", []).slice(-3e3)), queue = /* @__PURE__ */ new Map();
     const samples = new Map(get("unverified", []).filter((r) => r?.kind !== "local-json").slice(-500).map((r) => [r.text, r]));
     let lastSync = get("last_sync", 0), persistedSync = lastSync, lastDictPersistAt = Date.now(), dirtyDictCount = 0, firstSyncDone = false;
     let syncing = false, uploading = false, timer, sampleTimer, dirty = false, retry = 0, batchCap = 80;
@@ -507,8 +489,8 @@
           submitted.add(k);
           queue.delete(k);
         }
-        if (submitted.size > 8e3) {
-          const keep = [...submitted].slice(-8e3);
+        if (submitted.size > 3e3) {
+          const keep = [...submitted].slice(-3e3);
           submitted.clear();
           for (const k of keep) submitted.add(k);
         }
