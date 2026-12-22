@@ -3,13 +3,15 @@
 // @name:zh-CN   天使链接简体中文汉化
 // @name:zh-TW   天使鏈接簡體中文漢化
 // @namespace    http://tampermonkey.net/
-// @version      2.1.5
+// @version      2.1.6
 // @description  DMM Game エンジェリックリンク (天使链接) 汉化脚本
 // @description:zh-CN DMM Game エンジェリックリンク (天使链接) 汉化脚本
 // @description:zh-TW DMM Game エンジェリックリンク (天使鏈接) 漢化腳本
 // @author       mrrockist
 // @match        https://ancl.jp/game/pc/start/*
 // @icon         https://p.dmm.com/p/general/favicon.ico
+// @grant        GM_listValues
+// @grant        GM_deleteValue
 // @grant        GM_registerMenuCommand
 // @grant        GM_unregisterMenuCommand
 // @grant        GM_info
@@ -24,7 +26,7 @@
 
 (() => {
   // client/src/config.mjs
-  var VERSION = "2.1.5";
+  var VERSION = "2.1.6";
   var API_URL = "https://angel-link-api.mrrockist.workers.dev";
   var UPLOAD_PROTOCOL = 4;
   var ORIGIN = "https://ancl.jp";
@@ -63,8 +65,61 @@
   var IDB_NAME = "angel_link_v2_cache";
   var IDB_STORE = "kv";
   var IDB_DICT_KEY = "local_dict";
+  var LEGACY_GM_KEYS = [
+    "angel_link_v2_local_dict",
+    "angel_link_local_dict",
+    "angel_link_v2_last_sync",
+    "angel_link_v2_submitted",
+    "angel_link_v2_source_queue",
+    "angel_link_v2_unverified",
+    "angel_link_v2_story_urls_pending",
+    "angel_link_v2_story_urls_sent",
+    "angel_link_v2_catalog_synced",
+    "angel_link_v2_story_harvest_enabled",
+    "angel_link_v2_story_harvest_refused_until",
+    "angel_link_v2_hide_floating_badge",
+    "angel_link_v2_bootstrapped",
+    "angel_link_v2_gm_bloat_purged",
+    "angel_link_last_sync",
+    "angel_link_submitted",
+    "angel_link_unverified",
+    "angel_link_update_notice_ver"
+  ];
   var memStore = /* @__PURE__ */ new Map();
   var dbPromise = null;
+  function purgeLegacyGmStorage() {
+    if (typeof GM_deleteValue !== "function") return 0;
+    let removed = 0;
+    if (typeof GM_listValues === "function") {
+      let keys = null;
+      try {
+        keys = GM_listValues();
+      } catch {
+        keys = null;
+      }
+      if (Array.isArray(keys)) {
+        const ordered = [...keys].sort((a, b) => (/local_dict/.test(String(b)) ? 1 : 0) - (/local_dict/.test(String(a)) ? 1 : 0));
+        for (const k of ordered) {
+          try {
+            GM_deleteValue(k);
+            removed++;
+          } catch {
+          }
+        }
+        return removed;
+      }
+    }
+    if (get("gm_legacy_purged", false)) return 0;
+    for (const k of LEGACY_GM_KEYS) {
+      try {
+        GM_deleteValue(k);
+        removed++;
+      } catch {
+      }
+    }
+    set("gm_legacy_purged", true);
+    return removed;
+  }
   function pageStorage() {
     try {
       return gameWindow.localStorage || null;
@@ -2042,8 +2097,16 @@
   var images = /* @__PURE__ */ new Map();
   var frames = /* @__PURE__ */ new Map();
   var waitingSprites = /* @__PURE__ */ new Map();
+  var pendingBuild = /* @__PURE__ */ new Set();
+  var retryTimer = null;
+  var retryCount = 0;
   var installed = false;
   var boundCc = null;
+  function isRendererReady(cc) {
+    if (!cc?.Texture2D || !cc?.SpriteFrame) return false;
+    if (cc.renderer && typeof cc.renderer.Texture2D !== "function") return false;
+    return true;
+  }
   function currentSceneName(cc = boundCc || gameWindow.cc) {
     return cc?.director?.getScene?.()?.name || "";
   }
@@ -2065,20 +2128,61 @@
   }
   function buildFrame(cc, entry, img) {
     if (frames.has(entry.key)) return frames.get(entry.key);
-    if (!cc?.Texture2D || !cc?.SpriteFrame || !img) return null;
-    const tex = new cc.Texture2D();
-    if (typeof tex.initWithElement === "function") tex.initWithElement(img);
-    else tex._image = img;
-    const wPx = img.naturalWidth || img.width || entry.width;
-    const hPx = img.naturalHeight || img.height || entry.height;
-    const rect = cc.Rect ? new cc.Rect(0, 0, wPx, hPx) : { x: 0, y: 0, width: wPx, height: hPx };
-    const offset = cc.Vec2 ? new cc.Vec2(0, 0) : { x: 0, y: 0 };
-    const size = cc.Size ? new cc.Size(entry.width, entry.height) : { width: entry.width, height: entry.height };
-    const sf = new cc.SpriteFrame(tex, rect, false, offset, size);
-    sf.name = entry.name + "_zhcn";
-    sf.__alCustom = true;
-    frames.set(entry.key, sf);
-    return sf;
+    if (!isRendererReady(cc) || !img) return null;
+    try {
+      const tex = new cc.Texture2D();
+      if (typeof tex.initWithElement === "function") tex.initWithElement(img);
+      else tex._image = img;
+      const wPx = img.naturalWidth || img.width || entry.width;
+      const hPx = img.naturalHeight || img.height || entry.height;
+      const rect = cc.Rect ? new cc.Rect(0, 0, wPx, hPx) : { x: 0, y: 0, width: wPx, height: hPx };
+      const offset = cc.Vec2 ? new cc.Vec2(0, 0) : { x: 0, y: 0 };
+      const size = cc.Size ? new cc.Size(entry.width, entry.height) : { width: entry.width, height: entry.height };
+      const sf = new cc.SpriteFrame(tex, rect, false, offset, size);
+      sf.name = entry.name + "_zhcn";
+      sf.__alCustom = true;
+      frames.set(entry.key, sf);
+      return sf;
+    } catch {
+      return null;
+    }
+  }
+  function applyBuiltFrame(cc, entry, sf) {
+    const pending = waitingSprites.get(entry.key);
+    if (pending) {
+      waitingSprites.delete(entry.key);
+      for (const sprite of pending) {
+        if (sprite && sprite.isValid !== false && matchEntry(sprite._spriteFrame)?.key === entry.key) {
+          sprite.spriteFrame = sf;
+        }
+      }
+    }
+  }
+  function schedulePendingBuild() {
+    if (retryTimer || !pendingBuild.size || retryCount >= 60) return;
+    const run = () => {
+      retryTimer = null;
+      retryCount++;
+      flushPendingBuilds(boundCc || gameWindow.cc);
+      if (pendingBuild.size && retryCount < 60) schedulePendingBuild();
+    };
+    retryTimer = typeof gameWindow.setTimeout === "function" ? gameWindow.setTimeout(run, 100) : null;
+  }
+  function flushPendingBuilds(cc) {
+    if (!pendingBuild.size || !isRendererReady(cc)) return false;
+    let built = false;
+    for (const entry of [...pendingBuild]) {
+      const img = images.get(entry.key);
+      if (!img || !img.complete || !(img.naturalWidth > 0 || img.width > 0)) continue;
+      const sf = buildFrame(cc, entry, img);
+      if (sf) {
+        pendingBuild.delete(entry.key);
+        applyBuiltFrame(cc, entry, sf);
+        built = true;
+      }
+    }
+    if (built) refreshTextures(cc);
+    return built;
   }
   function preloadEntry(entry) {
     if (images.has(entry.key) || typeof gameWindow.Image !== "function") return images.get(entry.key);
@@ -2086,21 +2190,24 @@
     img.crossOrigin = "anonymous";
     images.set(entry.key, img);
     img.onload = () => {
-      if (!boundCc) return;
-      const sf = buildFrame(boundCc, entry, img);
-      if (!sf) return;
-      const pending = waitingSprites.get(entry.key);
-      if (pending) {
-        waitingSprites.delete(entry.key);
-        for (const sprite of pending) {
-          if (sprite && sprite.isValid !== false && matchEntry(sprite._spriteFrame)?.key === entry.key) {
-            sprite.spriteFrame = sf;
-          }
-        }
+      const cc = boundCc || gameWindow.cc;
+      if (!cc) {
+        pendingBuild.add(entry);
+        schedulePendingBuild();
+        return;
       }
-      refreshTextures(boundCc);
+      const sf = buildFrame(cc, entry, img);
+      if (!sf) {
+        pendingBuild.add(entry);
+        schedulePendingBuild();
+        return;
+      }
+      pendingBuild.delete(entry);
+      applyBuiltFrame(cc, entry, sf);
+      refreshTextures(cc);
     };
     img.onerror = () => {
+      pendingBuild.delete(entry);
       images.delete(entry.key);
     };
     img.src = entry.url;
@@ -2128,6 +2235,17 @@
   }
   function refreshTextures(cc = boundCc || gameWindow.cc) {
     if (!cc?.Sprite) return;
+    if (pendingBuild.size && isRendererReady(cc)) {
+      for (const entry of [...pendingBuild]) {
+        const img = images.get(entry.key);
+        if (!img || !img.complete || !(img.naturalWidth > 0 || img.width > 0)) continue;
+        const sf = buildFrame(cc, entry, img);
+        if (sf) {
+          pendingBuild.delete(entry);
+          applyBuiltFrame(cc, entry, sf);
+        }
+      }
+    }
     const scene = cc.director?.getScene?.();
     if (!scene) return;
     preloadForScene(scene.name);
@@ -2544,6 +2662,10 @@ button{font:inherit;cursor:pointer;border:0;background:none;color:inherit}
 
   // client/src/index.mjs
   function start() {
+    try {
+      purgeLegacyGmStorage();
+    } catch {
+    }
     const notify = createNotifier();
     notify.push("天使链接汉化启动中...", "#E91E63", 3e3);
     notify.push("by mrrockist", "#9C27B0", 2500);
