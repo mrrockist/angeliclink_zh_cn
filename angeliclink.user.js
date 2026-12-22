@@ -3,17 +3,18 @@
 // @name:zh-CN   天使链接简体中文汉化
 // @name:zh-TW   天使鏈接簡體中文漢化
 // @namespace    http://tampermonkey.net/
-// @version      2.1.3
+// @version      2.1.4
 // @description  DMM Game エンジェリックリンク (天使链接) 汉化脚本
 // @description:zh-CN DMM Game エンジェリックリンク (天使链接) 汉化脚本
 // @description:zh-TW DMM Game エンジェリックリンク (天使鏈接) 漢化腳本
 // @author       mrrockist
-// @match        https://ancl.jp/*
+// @match        https://ancl.jp/game/pc/start/*
 // @icon         https://p.dmm.com/p/general/favicon.ico
 // @grant        GM_setValue
 // @grant        GM_getValue
-// @grant        GM_registerMenuCommand
 // @grant        GM_unregisterMenuCommand
+// @grant        GM_registerMenuCommand
+// @grant        GM_deleteValue
 // @grant        GM_info
 // @grant        unsafeWindow
 // @run-at       document-start
@@ -26,7 +27,7 @@
 
 (() => {
   // client/src/config.mjs
-  var VERSION = "2.1.3";
+  var VERSION = "2.1.4";
   var API_URL = "https://angel-link-api.mrrockist.workers.dev";
   var UPLOAD_PROTOCOL = 4;
   var ORIGIN = "https://ancl.jp";
@@ -62,25 +63,164 @@
   var japanese = (s) => typeof s === "string" && /[\u3040-\u30ff\u3400-\u9fff]/.test(s);
 
   // client/src/storage.mjs
+  var IDB_NAME = "angel_link_v2_cache";
+  var IDB_STORE = "kv";
+  var IDB_DICT_KEY = "local_dict";
+  var LEGACY_BLOAT_KEYS = [
+    "angel_link_local_dict",
+    PREFIX + "local_dict",
+    "angel_link_untranslated",
+    "angel_link_submitted_v3",
+    "angel_link_waiting_sources_v3"
+  ];
+  var dbPromise = null;
   function get(key, fallback) {
     return typeof GM_getValue === "function" ? GM_getValue(PREFIX + key, fallback) : fallback;
   }
   function set(key, value) {
     if (typeof GM_setValue === "function") GM_setValue(PREFIX + key, value);
   }
-  function dictionary() {
-    let dict = get("local_dict", {});
-    if (!get("bootstrapped", false)) {
-      if (!Object.keys(dict).length && typeof GM_getValue === "function") {
-        const legacy = GM_getValue("angel_link_local_dict", {});
-        if (legacy && typeof legacy === "object" && !Array.isArray(legacy)) {
-          dict = { ...legacy };
-          set("local_dict", dict);
-        }
+  function delRaw(fullKey) {
+    if (typeof GM_deleteValue === "function") {
+      try {
+        GM_deleteValue(fullKey);
+      } catch {
       }
-      set("bootstrapped", true);
     }
-    return Object.assign(/* @__PURE__ */ Object.create(null), dict);
+  }
+  function purgeLegacyGmStorage() {
+    for (const key of LEGACY_BLOAT_KEYS) delRaw(key);
+  }
+  function openDb() {
+    const idb = gameWindow.indexedDB;
+    if (!idb || typeof idb.open !== "function") return Promise.resolve(null);
+    if (dbPromise) return dbPromise;
+    dbPromise = new Promise((resolve) => {
+      try {
+        const req = idb.open(IDB_NAME, 1);
+        req.onupgradeneeded = () => {
+          try {
+            const db = req.result;
+            if (db && !db.objectStoreNames?.contains?.(IDB_STORE)) db.createObjectStore(IDB_STORE);
+          } catch {
+          }
+        };
+        req.onsuccess = () => {
+          const db = req.result;
+          if (db) db.onversionchange = () => {
+            try {
+              db.close();
+            } catch {
+            }
+            dbPromise = null;
+          };
+          resolve(db || null);
+        };
+        req.onerror = () => {
+          dbPromise = null;
+          resolve(null);
+        };
+        req.onblocked = () => {
+          dbPromise = null;
+          resolve(null);
+        };
+      } catch {
+        dbPromise = null;
+        resolve(null);
+      }
+    });
+    return dbPromise;
+  }
+  function idbReadDict() {
+    return openDb().then((db) => {
+      if (!db) return null;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction(IDB_STORE, "readonly");
+          const req = tx.objectStore(IDB_STORE).get(IDB_DICT_KEY);
+          req.onsuccess = () => {
+            const val = req.result;
+            if (typeof val === "string") {
+              try {
+                const parsed = nativeParse(val);
+                resolve(parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null);
+              } catch {
+                resolve(null);
+              }
+            } else if (val && typeof val === "object" && !Array.isArray(val)) {
+              resolve(val);
+            } else resolve(null);
+          };
+          req.onerror = () => resolve(null);
+        } catch {
+          resolve(null);
+        }
+      });
+    });
+  }
+  function saveDict(dict) {
+    let serialized;
+    try {
+      serialized = JSON.stringify(dict);
+    } catch {
+      return Promise.resolve(false);
+    }
+    return openDb().then((db) => {
+      if (!db) return false;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction(IDB_STORE, "readwrite");
+          let settled = false;
+          const done = (ok) => {
+            if (!settled) {
+              settled = true;
+              resolve(ok);
+            }
+          };
+          tx.oncomplete = () => done(true);
+          tx.onerror = () => done(false);
+          tx.onabort = () => done(false);
+          const req = tx.objectStore(IDB_STORE).put(serialized, IDB_DICT_KEY);
+          if (req && typeof tx.oncomplete !== "function") {
+            req.onsuccess = () => done(true);
+          }
+          if (req) req.onerror = () => done(false);
+        } catch {
+          resolve(false);
+        }
+      });
+    });
+  }
+  function readLegacyGmDict() {
+    if (typeof GM_getValue !== "function") return null;
+    const v2 = GM_getValue(PREFIX + "local_dict", null);
+    if (v2 && typeof v2 === "object" && !Array.isArray(v2) && Object.keys(v2).length) return v2;
+    const legacy = GM_getValue("angel_link_local_dict", null);
+    if (legacy && typeof legacy === "object" && !Array.isArray(legacy) && Object.keys(legacy).length) return legacy;
+    return null;
+  }
+  function dictionary() {
+    const dict = /* @__PURE__ */ Object.create(null);
+    const legacy = readLegacyGmDict();
+    if (legacy) Object.assign(dict, legacy);
+    return dict;
+  }
+  async function hydrateDict(dict, onLoaded) {
+    const hadLegacy = Boolean(readLegacyGmDict());
+    const stored = await idbReadDict();
+    if (stored && Object.keys(stored).length) {
+      for (const k of Object.keys(dict)) delete dict[k];
+      Object.assign(dict, stored);
+      onLoaded?.(dict);
+    } else if (Object.keys(dict).length) {
+      await saveDict(dict);
+    }
+    if (hadLegacy || !get("gm_bloat_purged", false)) {
+      purgeLegacyGmStorage();
+      set("gm_bloat_purged", true);
+    }
+    if (!get("bootstrapped", false)) set("bootstrapped", true);
+    return dict;
   }
 
   // client/src/matcher.mjs
@@ -277,22 +417,28 @@
     }
     return { push, mount };
   }
-  function createSync(dict, matcher, notify) {
+  function createSync(dict, matcher, notify, dictReady = Promise.resolve(dict)) {
     const pushMsg = (text, color, duration) => notify?.push(text, color, duration);
     const submitted = new Set(get("submitted", []).slice(-8e3)), queue = /* @__PURE__ */ new Map();
     const samples = new Map(get("unverified", []).filter((r) => r?.kind !== "local-json").slice(-500).map((r) => [r.text, r]));
     let lastSync = get("last_sync", 0), persistedSync = lastSync, lastDictPersistAt = Date.now(), dirtyDictCount = 0, firstSyncDone = false;
     let syncing = false, uploading = false, timer, sampleTimer, dirty = false, retry = 0, batchCap = 80;
     let syncState = "idle", uploadState = "idle", droppedInvalid = 0;
-    function flushDict(force = false) {
-      if (!force && !dirtyDictCount) return;
-      set("local_dict", dict);
-      if (lastSync > persistedSync) {
-        persistedSync = lastSync;
-        set("last_sync", lastSync);
-      }
+    async function flushDict(force = false) {
+      if (!force && !dirtyDictCount) return false;
+      const snapDirty = dirtyDictCount, targetSync = lastSync;
       dirtyDictCount = 0;
       lastDictPersistAt = Date.now();
+      const ok = await saveDict(dict);
+      if (ok) {
+        if (targetSync > persistedSync) {
+          persistedSync = targetSync;
+          set("last_sync", targetSync);
+        }
+      } else {
+        dirtyDictCount += snapDirty;
+      }
+      return ok;
     }
     if (typeof gameWindow.addEventListener === "function") {
       gameWindow.addEventListener("pagehide", () => flushDict(false));
@@ -405,6 +551,11 @@
       if (syncing) return;
       syncing = true;
       try {
+        await dictReady;
+        if (!Object.keys(dict).length && lastSync > 0) {
+          lastSync = 0;
+          persistedSync = 0;
+        }
         let since = lastSync, cursor = 0, stamp, updated = false, loaded = false, newCount = 0, next = dict;
         do {
           const delta = await request("sync?since=" + since + "&cursor=" + cursor);
@@ -442,7 +593,7 @@
           matcher.reset(dict);
           refresh();
           dirtyDictCount += Math.max(1, newCount);
-          if (loaded || matcher.size() < 5e3 || dirtyDictCount >= 200 || Date.now() - lastDictPersistAt >= 18e5) flushDict(true);
+          if (loaded || matcher.size() < 5e3 || dirtyDictCount >= 200 || Date.now() - lastDictPersistAt >= 18e5) await flushDict(true);
         } else if (!dirtyDictCount && lastSync > persistedSync) {
           persistedSync = lastSync;
           set("last_sync", lastSync);
@@ -1298,10 +1449,13 @@
     m = url.pathname.match(/^\/img\/game\/asset\/text\/molab\/(molab_left_s\d+)\.json$/);
     if (m) return { kind: "molab_left", stem: m[1] };
   }
-  function installNetwork({ matcher, stories, catalog, harvester, onStoryTranslated, collect, persist }) {
+  function installNetwork({ matcher, stories, catalog, harvester, onStoryTranslated, collect, persist, dictReady }) {
     const seen = /* @__PURE__ */ new WeakSet(), xhrInfo = /* @__PURE__ */ new WeakMap(), buffers = /* @__PURE__ */ new WeakSet();
     const storyTexts = /* @__PURE__ */ new Map();
-    let storyTextBytes = 0;
+    let storyTextBytes = 0, dictLoaded = !dictReady;
+    if (dictReady) dictReady.then(() => {
+      dictLoaded = true;
+    });
     const resources = get("msgpack_resources", {}), manifest2 = /* @__PURE__ */ new Map();
     let retry, busy = false;
     function rememberStoryText(text) {
@@ -1341,6 +1495,10 @@
     }
     function walkMaster(root, source) {
       if (!root || typeof root !== "object") return;
+      if (!dictLoaded && dictReady) {
+        dictReady.then(() => walkMaster(root, source));
+        return;
+      }
       const visited = /* @__PURE__ */ new WeakSet();
       const skills = source.resource === "chara" ? skillOwners(root) : null;
       function visit(obj, path) {
@@ -1382,6 +1540,10 @@
       if (matcher.translate(text) === void 0 && !matcher.isTranslated(text)) collect(text, source);
     }
     function collectAssetJson(asset, data, transport) {
+      if (!dictLoaded && dictReady) {
+        dictReady.then(() => collectAssetJson(asset, data, transport));
+        return;
+      }
       if (asset.kind === "left_chara") {
         if (!data || typeof data !== "object" || Array.isArray(data)) return;
         for (const [section, val] of Object.entries(data)) {
@@ -1413,6 +1575,10 @@
       }
     }
     function collectBirthdayBonus(cal, transport) {
+      if (!dictLoaded && dictReady) {
+        dictReady.then(() => collectBirthdayBonus(cal, transport));
+        return;
+      }
       if (!Array.isArray(cal)) return;
       let touched = false;
       for (let i = 0; i < cal.length; i++) {
@@ -2399,7 +2565,14 @@ button{font:inherit;cursor:pointer;border:0;background:none;color:inherit}
     const notify = createNotifier();
     notify.push("天使链接汉化启动中...", "#E91E63", 3e3);
     notify.push("by mrrockist", "#9C27B0", 2500);
-    const dict = dictionary(), matcher = createMatcher(dict), sync = createSync(dict, matcher, notify);
+    const dict = dictionary(), matcher = createMatcher(dict);
+    let cocosRef = null, settingsRef = null;
+    const dictReady = hydrateDict(dict, (loaded) => {
+      matcher.reset(loaded);
+      cocosRef?.refreshScene?.();
+      settingsRef?.render?.();
+    }).catch(() => dict);
+    const sync = createSync(dict, matcher, notify, dictReady);
     const stories = createStoryCollector(request, notify);
     const catalog = createCatalogSync(request);
     let netApi = null;
@@ -2411,10 +2584,12 @@ button{font:inherit;cursor:pointer;border:0;background:none;color:inherit}
       ensureStoryMaster: () => netApi?.ensureStoryMaster?.()
     });
     const cocos = installCocos(matcher, sync.sample, installTextures, refreshTextures);
-    const network = installNetwork({ matcher, stories, catalog, harvester, onStoryTranslated: cocos.markTranslatedStory, ...sync });
+    cocosRef = cocos;
+    const network = installNetwork({ matcher, stories, catalog, harvester, onStoryTranslated: cocos.markTranslatedStory, dictReady, ...sync });
     netApi = network;
     const syncWithCloud = () => sync.syncWithCloud(cocos.refreshScene);
     const settingsUI = installSettingsUI({ sync, harvester, onManualSync: syncWithCloud, notify });
+    settingsRef = settingsUI;
     syncWithCloud().finally(() => settingsUI.render());
     sync.checkVersion();
     installDiagnostics(sync, stories, cocos, harvester);
