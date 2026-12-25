@@ -1,0 +1,79 @@
+name: Weekly Snapshot Backup
+
+on:
+  schedule:
+    # 每周一 UTC 00:00（北京时间周一 08:00）自动构建并同步至 snapshot-latest Release
+    - cron: '0 0 * * 1'
+  workflow_dispatch:
+    inputs:
+      include_v1_fallback:
+        description: '合并 1.0 旧库中 2.0 未收录的兜底词条（优先使用 2.0 译文）'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: weekly-snapshot-backup
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Check required secrets
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_V2_DATABASE_ID: ${{ secrets.CF_D1_V2_DATABASE_ID }}
+        run: |
+          missing=()
+          [ -z "$CF_API_TOKEN" ] && missing+=("CF_API_TOKEN")
+          [ -z "$CF_ACCOUNT_ID" ] && missing+=("CF_ACCOUNT_ID")
+          [ -z "$CF_D1_V2_DATABASE_ID" ] && missing+=("CF_D1_V2_DATABASE_ID")
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "::error::缺少以下 GitHub Actions Repository Secrets：${missing[*]}"
+            exit 1
+          fi
+
+      - name: Export and compress snapshot from Cloudflare D1 (read-only)
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_V2_DATABASE_ID: ${{ secrets.CF_D1_V2_DATABASE_ID }}
+          CF_D1_V1_DATABASE_ID: ${{ secrets.CF_D1_V1_DATABASE_ID }}
+          INCLUDE_V1_FALLBACK: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.include_v1_fallback) || 'true' }}
+          PUBLISH_TO_KV: 'false'
+          OUT_DIR: dist
+        run: node scripts/build-snapshot.mjs
+
+      - name: Publish snapshot-latest GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="snapshot-latest"
+          TITLE="AngelicLink 2.0 最新词库快照"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/snapshot.json.gz dist/snapshot-meta.json --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes-file dist/release-notes.md
+          else
+            gh release create "$TAG" dist/snapshot.json.gz dist/snapshot-meta.json \
+              --target "${GITHUB_REF_NAME}" \
+              --title "$TITLE" \
+              --notes-file dist/release-notes.md \
+              --latest
+          fi
+
+      - name: Write job summary
+        run: |
+          cat dist/release-notes.md >> "$GITHUB_STEP_SUMMARY"
