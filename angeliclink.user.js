@@ -3,7 +3,7 @@
 // @name:zh-CN   天使链接简体中文汉化
 // @name:zh-TW   天使鏈接簡體中文漢化
 // @namespace    http://tampermonkey.net/
-// @version      2.1.6
+// @version      2.1.7
 // @description  DMM Game エンジェリックリンク (天使链接) 汉化脚本
 // @description:zh-CN DMM Game エンジェリックリンク (天使链接) 汉化脚本
 // @description:zh-TW DMM Game エンジェリックリンク (天使鏈接) 漢化腳本
@@ -26,7 +26,7 @@
 
 (() => {
   // client/src/config.mjs
-  var VERSION = "2.1.6";
+  var VERSION = "2.1.7";
   var API_URL = "https://angel-link-api.mrrockist.workers.dev";
   var UPLOAD_PROTOCOL = 4;
   var ORIGIN = "https://ancl.jp";
@@ -264,8 +264,17 @@
   var normalize = (s) => s.normalize("NFC").replace(/\r\n?/g, "\n").replace(/[ \t\u00a0\u3000]+$/gm, "");
   var variant = (s) => normalize(s).replace(/^[ \u3000\u00a0]+/gm, "").replace(/[ \u00a0\u3000]+/g, " ").replace(/[~〜]/g, "～").replace(/\?/g, "？").replace(/!/g, "！").replace(/：/g, ":");
   var tag = /(<\/?(?:color|c|b|i|u|size|outline|br)(?:[=\s][^<>]*)?\/?>)/ig;
-  var NUMERIC_TEMPLATE = /^(?:\$\d+(?:章|位|話|话|日目|日前|時間前|月前|ターン(?:まで|経過後)?|回合|回|個|件|人|体|枚|本)(?:～\$\d+(?:位|話|话|日目|日前|時間前|月前|日|回))?)+$/;
+  var NUMERIC_TEMPLATE = /^(?:(?:(?:残り)?\$\d+(?:章|位|話|话|日目|日前|時間前|月前|ターン(?:まで|経過後)?|回合|回|個|件|人|体|枚|本)(?:～\$\d+(?:位|話|话|日目|日前|時間前|月前|日|回))?)+|[^\s]+レジスト\$\d+%)$/;
   var NUMERIC_CAPTURE = "([+\\-−]?[0-9０-９][0-9０-９,]*(?:\\.[0-9０-９]+)?)";
+  var TARGET_CAT_SRC = "(?:物理敵|魔法敵|物理味方|魔法味方|[日月火水木金土]属性(?:敵|味方)|敵|味方|自分|なし)";
+  var RE_EFF_COND = /^([日月火水木金土])属性の(敵|味方)が(\d+)体(以上|以下)?いる時(?:\s+|$)/;
+  var RE_TRAIT_TURN = /^(戦闘開始時から)(\d+)(ターン後?)(?:\s+|$)/;
+  var RE_TRAIT_HP = /^(自分のHPが|対象の敵の残HPが)(\d+)(%(?:以下|以上))(?:\s+|$)/;
+  var RE_TRAIT_FIXED = /^(オーバーキル追撃時|[1-6]枠目配置時)(?:\s+|$)/;
+  var RE_TARGET_POS = new RegExp(`^(${TARGET_CAT_SRC}):(\\d+(?:/\\d+)*)$`);
+  var RE_TARGET_ALL = new RegExp(`^(${TARGET_CAT_SRC})(?: (.+?))? 全体$`);
+  var RE_TARGET_CNT = new RegExp(`^(${TARGET_CAT_SRC}) (.*?)(\\d+)体$`);
+  var RE_TARGET_ONLY = new RegExp(`^${TARGET_CAT_SRC}$`);
   function template(key, cn) {
     const groups = /* @__PURE__ */ new Map();
     const capture = NUMERIC_TEMPLATE.test(key) ? NUMERIC_CAPTURE : "([\\s\\S]+?)";
@@ -329,6 +338,8 @@
       if (m) return `${m[1]}【${direct(m[2]) ?? m[2]}・${direct(m[3]) ?? m[3]}・${m[4]}】`;
       const resolved = matchTemplate(key);
       if (resolved !== void 0) return resolved;
+      const skillDetail = translateSkillDetail(key);
+      if (skillDetail !== void 0) return skillDetail;
       m = key.match(/^([+\-−]?\d[\d,]*(?:\.\d+)?)(\D.*)$/);
       if (m) for (const n of ["0", "1"]) {
         const translated = direct(n + m[2]) ?? direct(n + m[2].trimStart());
@@ -353,6 +364,79 @@
         const base = direct(m[1]) ?? (values.has(m[1]) ? m[1] : void 0);
         if (base) return base + (m[2] === "の聖" ? "圣典" : "的");
       }
+    }
+    function translateSkillDetail(key) {
+      let m = key.match(/^(.+?)(\s*:\s*[+\-−]?\d[\d,]*(?:\.\d+)?%\([+\-−]?\d[\d,]*(?:\.\d+)?\))$/);
+      if (m) {
+        const base = direct(m[1]);
+        if (base) return base + m[2];
+      }
+      m = key.match(/^(.+?)\s+耐久値(\d[\d,]*)$/);
+      if (m) {
+        const base = direct(m[1]);
+        if (base) return `${base} 耐久值${m[2]}`;
+      }
+      m = key.match(/^(.+?)\s+(物理|魔法)\s+(\d[\d,]*)$/);
+      if (m) {
+        const base = direct(m[1]);
+        if (base) return `${base} ${direct(m[2]) ?? m[2]} ${m[3]}`;
+      }
+      let rest = key;
+      const prefixes = [];
+      m = rest.match(RE_EFF_COND);
+      if (m) {
+        prefixes.push(`${m[1]}属性${m[2] === "敵" ? "敌方" : "我方"}${m[3]}名${m[4] || ""}时`);
+        rest = rest.slice(m[0].length);
+      }
+      let tm = rest.match(RE_TRAIT_TURN) || rest.match(RE_TRAIT_HP);
+      if (tm) {
+        const tpl = direct(tm[1] + "$cnt" + tm[3]);
+        if (!tpl) return;
+        prefixes.push(tpl.replace("$cnt", tm[2]));
+        rest = rest.slice(tm[0].length);
+      } else if (tm = rest.match(RE_TRAIT_FIXED)) {
+        const tr = direct(tm[1]);
+        if (!tr) return;
+        prefixes.push(tr);
+        rest = rest.slice(tm[0].length);
+      }
+      if (!rest) return prefixes.length ? prefixes.join(" ") : void 0;
+      let body;
+      if (prefixes.length && rest === "応援効果") {
+        body = direct("応援効果");
+      } else if (prefixes.length && (m = rest.match(/^残り(\d+)ターン$/))) {
+        const tpl = direct("残り$1ターン");
+        if (tpl) body = tpl.replace("$1", m[1]);
+      } else if (m = rest.match(/^(.+?)(場合に追加効果)$/)) {
+        const sub = direct(m[1]), suf = direct(m[2]);
+        if (sub && suf) body = sub + suf;
+      } else if (m = rest.match(RE_TARGET_POS)) {
+        const cat = direct(m[1]);
+        if (cat) body = `${cat}:${m[2]}`;
+      } else if (m = rest.match(RE_TARGET_ALL)) {
+        const cat = direct(m[1]);
+        if (cat) {
+          if (!m[2]) body = `${cat} 全体`;
+          else {
+            const prio = direct(m[2]);
+            if (prio) body = `${cat} ${prio} 全体`;
+          }
+        }
+      } else if (m = rest.match(RE_TARGET_CNT)) {
+        const cat = direct(m[1]);
+        if (cat) {
+          const rawPrio = m[2].trim();
+          if (!rawPrio) body = `${cat} ${m[3]}名`;
+          else {
+            const prio = direct(rawPrio);
+            if (prio) body = `${cat} ${prio}${m[3]}名`;
+          }
+        }
+      } else if (prefixes.length && RE_TARGET_ONLY.test(rest)) {
+        body = direct(rest);
+      }
+      if (!body) return;
+      return prefixes.length ? `${prefixes.join(" ")} ${body}` : body;
     }
     function translate(s) {
       if (typeof s !== "string" || !s) return;
@@ -1831,6 +1915,21 @@
 
   // client/src/cocos-hook.mjs
   var MNG_OVERRIDES = Object.freeze({ "メイン": "字组", "レッド": "红宝牌", "ボーナス": "明宝牌", "ゲーム": "局", "用語": "术语" });
+  function computeSpaceHoleCenterX(text, fontSize, measureWidth) {
+    if (typeof text !== "string" || !(fontSize > 0)) return null;
+    const line = text.split("\n")[0];
+    const m = line.match(/([\u3000 ]{2,})(?=[次回])/) || line.match(/([\u3000]{2,}[ ]*|[ ]{3,})/);
+    if (!m || m.index == null) return null;
+    const fallback = (s) => {
+      let w = 0;
+      for (const ch of s) w += ch.charCodeAt(0) <= 127 ? 0.55 * fontSize : fontSize;
+      return w;
+    };
+    const measure = typeof measureWidth === "function" ? measureWidth : fallback;
+    const total = measure(line), pre = measure(line.slice(0, m.index)), gap = measure(m[1]);
+    if (!Number.isFinite(total) || !Number.isFinite(pre) || !Number.isFinite(gap) || total <= 0 || gap <= 0) return null;
+    return -total / 2 + pre + gap / 2;
+  }
   function isOpponentNameComponent(component) {
     let node = component.node;
     for (const name of ["TxtDetail", "TitName", "Background", "QST_match_Enemy"]) {
@@ -1846,6 +1945,10 @@
     return node.parent?.name === "Balloon" && node.parent?.parent?.name === "BalloonCol";
   }
   function installCocos(matcher, sample, installTextures2, refreshTextures2) {
+    const fontName = "FZZhengHei_Web";
+    const fontUrl = "https://raw.githubusercontent.com/mrrockist/angeliclink_zh_cn/assets/方正正中黑_GBK.ttf";
+    const fontBackupUrl = "https://raw.githubusercontent.com/jiecaobai/backup/main/方正正中黑_GBK.ttf";
+    const fontStack = `"${fontName}", "方正正中黑_GBK", "方正正中黑简体", "SimHei", "黑体", "Microsoft YaHei", sans-serif`;
     const sources = /* @__PURE__ */ new WeakMap(), installed2 = /* @__PURE__ */ new WeakSet(), assemblers = /* @__PURE__ */ new WeakSet();
     const storyDialogues = /* @__PURE__ */ new Set(), activeStoryLine = /* @__PURE__ */ new WeakMap();
     const compact = (s) => s.replace(/[\r\n]+/g, "");
@@ -1896,12 +1999,71 @@
       const source = prior && prior.rendered === value ? prior.source : value;
       if (typeof source !== "string" || isOpponentNameComponent(component) || isTranslatedStoryPrefix(component, source)) {
         sources.delete(component);
-        return guarded(setter, component, [source]);
+        const out2 = guarded(setter, component, [source]);
+        scheduleGachaCountAlign(component);
+        return out2;
       }
       const sceneName = gameWindow.cc?.director?.getScene?.()?.name || "";
       const rendered = (sceneName.startsWith("MNG_") && Object.hasOwn(MNG_OVERRIDES, source) ? MNG_OVERRIDES[source] : matcher.translate(source)) ?? source;
       sources.set(component, { source, rendered });
-      return guarded(setter, component, [rendered]);
+      const out = guarded(setter, component, [rendered]);
+      scheduleGachaCountAlign(component);
+      return out;
+    }
+    let measureCtx = null;
+    function measureLabelWidth(text, fontSize, spacingX = 0) {
+      if (!measureCtx && typeof gameWindow.document?.createElement === "function") {
+        try {
+          measureCtx = gameWindow.document.createElement("canvas")?.getContext?.("2d") || null;
+        } catch {
+          measureCtx = null;
+        }
+      }
+      if (measureCtx && typeof measureCtx.measureText === "function") {
+        try {
+          measureCtx.font = `${fontSize}px ${fontStack}`;
+          const base = measureCtx.measureText(text).width;
+          if (Number.isFinite(base) && base >= 0) return base + (spacingX && text.length > 1 ? spacingX * (text.length - 1) : 0);
+        } catch {
+        }
+      }
+      let width = 0;
+      for (const ch of text) width += ch.charCodeAt(0) <= 127 ? 0.55 * fontSize : fontSize;
+      return width + (spacingX && text.length > 1 ? spacingX * (text.length - 1) : 0);
+    }
+    function alignGachaCount(descComp) {
+      if (!descComp || descComp.isValid === false) return;
+      const node = descComp.node;
+      if (!node || node.isValid === false || node.name !== "TxtDescription") return;
+      const valueNode = typeof node.getChildByName === "function" ? node.getChildByName("TxtValue") : (node.children || []).find((ch) => ch?.name === "TxtValue");
+      if (!valueNode || valueNode.isValid === false) return;
+      const rec = sources.get(descComp);
+      if (!rec || typeof rec.source !== "string" || !rec.source.includes("を消費してガチャを")) return;
+      const rendered = descComp.string ?? descComp._string ?? rec.rendered;
+      if (typeof rendered !== "string" || rendered === rec.source) return;
+      const fontSize = Number(descComp.fontSize) > 0 ? Number(descComp.fontSize) : 20;
+      const spacingX = Number(descComp.spacingX) || 0;
+      const cx = computeSpaceHoleCenterX(rendered, fontSize, (s) => measureLabelWidth(s, fontSize, spacingX));
+      if (cx !== null && Number.isFinite(cx)) valueNode.x = Math.round(cx * 10) / 10;
+    }
+    const pendingAlign = /* @__PURE__ */ new Set();
+    function scheduleGachaCountAlign(component) {
+      const node = component?.node;
+      if (!node) return;
+      let descComp = null;
+      if (node.name === "TxtDescription") descComp = component;
+      else if (node.name === "TxtValue" && node.parent?.name === "TxtDescription") {
+        descComp = typeof node.parent.getComponent === "function" ? node.parent.getComponent(gameWindow.cc?.Label) : (node.parent._components || []).find((c) => isLabel(c)) || null;
+      }
+      if (!descComp) return;
+      const rec = sources.get(descComp);
+      if (!rec || typeof rec.source !== "string" || !rec.source.includes("を消費してガチャを")) return;
+      if (pendingAlign.has(descComp)) return;
+      pendingAlign.add(descComp);
+      Promise.resolve().then(() => {
+        pendingAlign.delete(descComp);
+        alignGachaCount(descComp);
+      });
     }
     function isLabel(c) {
       return c && c.isValid !== false && [gameWindow.cc?.Label, gameWindow.cc?.RichText].some((Type) => Type && c instanceof Type);
@@ -1977,10 +2139,6 @@
       if (!install()) gameWindow.requestAnimationFrame?.(wait);
     }
     wait();
-    const fontName = "FZZhengHei_Web";
-    const fontUrl = "https://raw.githubusercontent.com/mrrockist/angeliclink_zh_cn/assets/方正正中黑_GBK.ttf";
-    const fontBackupUrl = "https://raw.githubusercontent.com/jiecaobai/backup/main/方正正中黑_GBK.ttf";
-    const fontStack = `"${fontName}", "方正正中黑_GBK", "方正正中黑简体", "SimHei", "黑体", "Microsoft YaHei", sans-serif`;
     function injectFont() {
       if (!gameWindow.document?.head || !gameWindow.document?.body) {
         gameWindow.requestAnimationFrame?.(injectFont);
@@ -2027,6 +2185,15 @@
     width,
     height,
     url: `${ASSETS_BASE}/mng/${name}.${ext}`
+  });
+  var eve = (name, width, height, uuids, ext = "png") => ({
+    key: "eve_" + name,
+    name,
+    scenePrefix: "EVE_",
+    uuids,
+    width,
+    height,
+    url: `${ASSETS_BASE}/eve/${name}.${ext}`
   });
   var ENTRIES = Object.freeze([
     {
@@ -2084,7 +2251,19 @@
     mng("tutorial_slide1", 826, 440, ["1e4b948b-532f-40d7-83d3-46a2feacea4f", "1eS5SLUy9A14PTRqL+rOpP", "1111da8a-cfaf-4b48-a74e-27e228479fe9", "11EdqKz69LSKdOJ+IoR5/p"], "jpg"),
     mng("tutorial_slide2", 826, 440, ["64ae871d-3060-48a7-9df6-05f8b688d27b", "64rocdMGBIp532Bfi2iNJ7", "de06903c-c59c-4421-9ebd-c47f1feddca6", "deBpA8xZxEIZ69xH8f7dym"], "jpg"),
     mng("tutorial_slide3", 826, 440, ["0670a132-c1c0-4451-9912-d55fe6d5f4ee", "06cKEywcBEUZkS1V/m1fTu", "0e560a80-d074-4800-8aed-2e948e7b6ea5", "0eVgqA0HRIAIrtLpSOe26l"], "jpg"),
-    mng("tutorial_slide4", 826, 440, ["9229ed11-7edc-40ce-b5ef-8ab74189d11a", "92Ke0RftxAzrXvirdBidEa", "c623fe0a-7770-4673-9d85-f33fb3d96c3f", "c6I/4Kd3BGc52F8z+z2Ww/"], "jpg")
+    mng("tutorial_slide4", 826, 440, ["9229ed11-7edc-40ce-b5ef-8ab74189d11a", "92Ke0RftxAzrXvirdBidEa", "c623fe0a-7770-4673-9d85-f33fb3d96c3f", "c6I/4Kd3BGc52F8z+z2Ww/"], "jpg"),
+    eve("btn_ex_event_normal", 116, 85, ["f8f24eff-1e4e-4864-9ef0-cb42686bcc7e", "f88k7/Hk5IZJ7wy0Joa8x+", "e0bc8ffd-2979-4734-b538-daac69702234", "e0vI/9KXlHNLU42qxpcCI0"]),
+    eve("btn_ex_event_hard", 120, 87, ["c7a7427d-3b05-475b-8a26-df6aac1c13ea", "c7p0J9OwVHW4om32qsHBPq", "a83febb2-e707-4cae-826d-dc8f67839016", "a8P+uy5wdMroJt3I9ng5AW"]),
+    eve("btn_ex_event_VeryHard", 108, 87, ["f2235da7-1387-44d0-84f0-151dce9754fe", "f2I12nE4dE0ITwFR3Ol1T+", "49120ad5-1b02-4550-abcd-eb7b78a47745", "49EgrVGwJFUKvN63t4pHdF"]),
+    eve("btn_ex_Ranking", 163, 153, ["5b8c8e15-0e88-45c0-a543-f4544032a690", "5bjI4VDohFwKVD9FRAMqaQ", "fd7070ec-4c85-49f6-aada-bf2db6fc62a9", "fdcHDsTIVJ9qravy22/GKp"]),
+    eve("btn_ex_Ranking_detail", 104, 32, ["25644b8e-3739-4bcf-9591-e903e5411e38", "25ZEuONzlLz5WR6QPlQR44", "b0418357-fa55-42ab-ae12-ee1ae3551621", "b0QYNX+lVCq64S7hrjVRYh"]),
+    eve("btn_ex_details", 79, 28, ["9e5fa508-6289-4e76-9358-3487a1191ac9", "9eX6UIYolOdpNYNIehGRrJ", "5d32f98d-cb03-4a3b-ac31-7235dce442ff", "5dMvmNywNKO6wxcjXc5EL/"]),
+    eve("btn_ex_quest", 132, 79, ["8a7849ad-e5f6-4f7f-a942-ccd85c9f1001", "8aeEmt5fZPf6lCzNhcnxAB", "9731d18e-154d-4ca7-9fda-28b5b79cc7fe", "97MdGOFU1Mp5/aKLW3nMf+"]),
+    eve("btn_ex_exchange", 122, 82, ["5f95efb6-246e-407f-b051-29f55d6f34d1", "5fle+2JG5Af7BRKfVdbzTR", "cd5dd642-1b99-4e6e-bf4d-24eb369103c2", "cdXdZCG5lObr9NJOs2kQPC"]),
+    eve("btn_ex_event_gacha", 158, 123, ["bbf5adb1-2ce7-4082-b1ba-482eb960895d", "bb9a2xLOdAgrG6SC65YIld", "1c1d4a13-95eb-436f-8d4d-fa9cc77a384c", "1cHUoTletDb41N+pzHejhM"]),
+    eve("btn_ex_mission", 82, 75, ["34f546ac-e88c-4524-a38d-ebd82d15a80f", "349Uas6IxFJKON69gtFagP", "5d65c0ae-7c36-4dfa-b582-7a7dda350744", "5dZcCufDZN+rWCen3aNQdE"]),
+    eve("btn_ex_story", 82, 74, ["7451c5fb-25ec-49d6-8d15-facf7eb8f1fe", "74UcX7JexJ1o0V+s9+uPH+", "d1b319bd-57f6-4d5e-a66f-48649d2bd8e3", "d1sxm9V/ZNXqZvSGSdK9jj"]),
+    eve("btn_ex_attack", 82, 79, ["f0d88bf2-2009-430a-b4a6-8bc4e89dcfbe", "f02IvyIAlDCrSmi8Tonc++", "e1008dac-9612-4063-8c5c-6aab929a33a9", "e1AI2slhJAY4xcaquSmjOp"])
   ]);
   var manifest = Object.freeze(Object.fromEntries(ENTRIES.map((e) => [e.key, e])));
   var byUuid = /* @__PURE__ */ new Map();
