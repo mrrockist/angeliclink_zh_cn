@@ -1,4 +1,4 @@
-# AngelicLink_zh_cn (天使链接简体中文汉化脚本 2.1)
+# AngelicLink_zh_cn (天使链接简体中文汉化脚本)
 
 基于 Tampermonkey 的 DMM 游戏 **エンジェリックリンク（天使链接）** 网页版汉化脚本。
 
