@@ -65,12 +65,12 @@ jobs:
           TITLE="AngelicLink 2.0 最新词库快照"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/snapshot.json.gz dist/snapshot-meta.json --clobber
-            gh release edit "$TAG" --title "$TITLE" --notes-file dist/release-notes.md
+            gh release edit "$TAG" --title "$TITLE" --notes ""
           else
             gh release create "$TAG" dist/snapshot.json.gz dist/snapshot-meta.json \
               --target "${GITHUB_REF_NAME}" \
               --title "$TITLE" \
-              --notes-file dist/release-notes.md \
+              --notes "" \
               --latest
           fi
 
